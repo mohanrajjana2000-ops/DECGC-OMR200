@@ -1004,108 +1004,42 @@ def clear_test_history(test_dir, history_file):
 
 
 # ==========================================================
-# HD Camera Direct Rear-Camera Controller
+# Silent Uploader Capture Attribute Controllers (No Extra Buttons)
 # ==========================================================
-def render_hd_camera_launch_button(has_scans):
-    """HD Camera Tab-ல் மட்டும் கேலரிக்குப் போகாமல் நேரடியாக பின்புற HD கேமராவைத் திறக்கும்."""
-    btn_label = "📸 Scan Next Sheet (Open HD Camera)" if has_scans else "📸 Open HD Camera to Scan OMR"
-    btn_html = f"""
+def sync_uploader_capture_attribute(enable_camera):
+    """கூடுதல் பட்டன் இல்லாமல், மேலே உள்ள Uploader-ல் மட்டும் கேமரா/கேலரி அமைப்பை இயக்கும்."""
+    flag_js = "true" if enable_camera else "false"
+    script_html = f"""
     <!DOCTYPE html>
     <html>
-    <head>
-    <meta charset="utf-8">
-    <style>
-      body {{
-        margin: 0;
-        padding: 2px 0;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-      }}
-      .hd-btn {{
-        width: 100%;
-        border: none;
-        border-radius: 10px;
-        padding: 13px 16px;
-        font-size: 15px;
-        font-weight: 700;
-        color: #ffffff;
-        background: linear-gradient(135deg, #16a34a 0%, #15803d 100%);
-        cursor: pointer;
-        box-shadow: 0 2px 6px rgba(22, 163, 74, 0.25);
-      }}
-      .hd-btn:active {{
-        transform: scale(0.99);
-      }}
-    </style>
-    </head>
+    <head><meta charset="utf-8"></head>
     <body>
-      <button class="hd-btn" onclick="openRearCamera()">{btn_label}</button>
       <script>
-        function getMainFileInput() {{
+        const useRearCam = {flag_js};
+        function applyCaptureMode() {{
           try {{
             const inputs = window.parent.document.querySelectorAll('input[type="file"]');
             for (const inp of inputs) {{
-              if (inp.offsetParent !== null || inp.closest('[data-testid="stFileUploader"]')) {{
-                return inp;
+              if (useRearCam) {{
+                inp.setAttribute("accept", "image/*");
+                inp.setAttribute("capture", "environment");
+              }} else {{
+                inp.setAttribute("accept", "image/jpeg,image/png,image/jpg");
+                inp.removeAttribute("capture");
               }}
             }}
-            return inputs.length ? inputs[inputs.length - 1] : null;
-          }} catch (e) {{
-            return null;
-          }}
+          }} catch (e) {{}}
         }}
-
-        function enforceCameraCapture() {{
-          const inp = getMainFileInput();
-          if (!inp) return;
-          inp.setAttribute("accept", "image/*");
-          inp.setAttribute("capture", "environment");
-        }}
-
-        function openRearCamera() {{
-          enforceCameraCapture();
-          const inp = getMainFileInput();
-          if (inp) inp.click();
-        }}
-
-        enforceCameraCapture();
+        applyCaptureMode();
         try {{
-          const obs = new MutationObserver(() => enforceCameraCapture());
+          const obs = new MutationObserver(() => applyCaptureMode());
           obs.observe(window.parent.document.body, {{ childList: true, subtree: true }});
         }} catch (e) {{}}
       </script>
     </body>
     </html>
     """
-    components.html(btn_html, height=54, scrolling=False)
-
-
-def clear_gallery_capture_attribute():
-    """Gallery Upload Tab-ல் கேமரா லாக்கை நீக்கி கேலரி/பைல் தேர்வு திறக்க வைக்கும்."""
-    clear_html = """
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body>
-      <script>
-        function clearCapture() {
-          try {
-            const inputs = window.parent.document.querySelectorAll('input[type="file"]');
-            for (const inp of inputs) {
-              inp.setAttribute("accept", "image/jpeg,image/png,image/jpg");
-              inp.removeAttribute("capture");
-            }
-          } catch (e) {}
-        }
-        clearCapture();
-        try {
-          const obs = new MutationObserver(() => clearCapture());
-          obs.observe(window.parent.document.body, { childList: true, subtree: true });
-        } catch (e) {}
-      </script>
-    </body>
-    </html>
-    """
-    components.html(clear_html, height=0, scrolling=False)
+    components.html(script_html, height=0, scrolling=False)
 
 
 # ==========================================================
@@ -1140,7 +1074,8 @@ def build_whatsapp_result_url(rec, test_name, exam_date="", rank=None, total_q=2
         f"Correct: {rec['Correct']} | Wrong: {rec['Total Incorrect']} | Unanswered: {rec['Unanswered']}"
         f"{note_line}"
     )
-    return f"https://wa.me/{phone}?text={quote(msg)}"
+    # web.whatsapp.com/send நேரடியாக ஒரே WhatsApp Web Tab-க்குள் திறக்க உதவும்
+    return f"https://web.whatsapp.com/send?phone={phone}&text={quote(msg)}"
 
 
 def render_single_persistent_whatsapp_button(test_id, rec, wa_url):
@@ -1251,7 +1186,7 @@ def render_bulk_whatsapp_launcher(test_id, records, test_name, exam_date, total_
 
     test_id_json = json.dumps(test_id)
     items_json = json.dumps(queue_items, ensure_ascii=False).replace("</", "<\\/")
-    panel_height = min(500, 210 + len(queue_items) * 44)
+    panel_height = min(515, 225 + len(queue_items) * 44)
 
     html_code = f"""
     <!DOCTYPE html>
@@ -1398,11 +1333,11 @@ def render_bulk_whatsapp_launcher(test_id, records, test_name, exam_date, total_
       </div>
 
       <div id="popupWarn" class="popup-alert">
-        ⚠️ உங்கள் Browser 2-வது சாளரத்தை Pop-up Blocker மூலம் தடுத்துள்ளது! பச்சை நிற <b>"⏭️ Send Next"</b> பட்டனை ஒவ்வொரு மாணவருக்கும் கிளிக் செய்தால் தடையின்றித் திறக்கும்.
+        ⚠️ உங்கள் Browser 2-வது சாளரத்தை Pop-up Blocker மூலம் தடுத்துள்ளது! பச்சை நிற <b>"⏭️ Send Next"</b> பட்டனை ஒவ்வொரு மாணவருக்கும் கிளிக் செய்தால் ஒரே Tab-க்குள் தடையின்றித் திறக்கும்.
       </div>
 
       <div class="tip">
-        ✅ <b>நிரந்தர நினைவகம்:</b> ஒருமுறை அனுப்பியவர்களுக்கு <b>Sent ✅ / Resend</b> நிலை சேமிக்கப்படும் — பக்கத்தை Refresh செய்தாலும் மாறாது.
+        💡 <b>ஒரே Tab-ல் திறக்க:</b> ஏற்கனவே தனியாகத் திறந்துள்ள பழைய WhatsApp Web Tab-ஐ Close செய்துவிட்டு முதல் மாணவருக்கு <b>Send</b> அழுத்தவும்; அதன்பிறகு அனைத்து மாணவர்களும் <b>அந்த ஒரே WhatsApp Web Tab-க்குள்ளேயே</b> வரிசையாகத் திறப்பார்கள்.
       </div>
 
       <div class="table-wrap">
@@ -2726,12 +2661,14 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
 
 
 # ==========================================================
-# View 1: HD Camera Tab (Direct Rear HD Camera Capture)
+# View 1: HD Camera Tab (Uploader Only — No Green Button)
 # ==========================================================
 if active_nav == "hd_cam":
     if not answer_key:
         st.warning(f"இடதுபுற Menu (>>) திறந்து '{active_test_name}'-க்கான Answer Key CSV-ஐ Upload செய்யவும்.")
     else:
+        sync_uploader_capture_attribute(enable_camera=True)
+
         if "hd_cam_reset_counter" not in st.session_state:
             st.session_state.hd_cam_reset_counter = 0
 
@@ -2741,8 +2678,6 @@ if active_nav == "hd_cam":
             accept_multiple_files=True,
             key=f"hd_cam_uploader_{active_test_id}_{st.session_state.hd_cam_reset_counter}"
         )
-
-        render_hd_camera_launch_button(has_scans=bool(hd_cam_files))
 
         has_hd_results = run_batch_scanner_pipeline(
             uploaded_files=hd_cam_files,
@@ -2765,7 +2700,7 @@ elif active_nav == "gallery":
     if not answer_key:
         st.warning(f"இடதுபுற Menu (>>) திறந்து '{active_test_name}'-க்கான Answer Key CSV-ஐ Upload செய்யவும்.")
     else:
-        clear_gallery_capture_attribute()
+        sync_uploader_capture_attribute(enable_camera=False)
 
         if "gallery_reset_counter" not in st.session_state:
             st.session_state.gallery_reset_counter = 0
@@ -2813,7 +2748,7 @@ elif active_nav == "saved":
 
         safe_test_fname = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in active_test_name)
 
-        with st.expander("📲 Send Results on WhatsApp (1-Click Bulk & Individual)", expanded=False):
+        with st.expander("📲 Send Results on WhatsApp (Same Tab in Chrome)", expanded=False):
             wa_extra_note = st.text_input(
                 "கூடுதல் செய்தி (Optional - அனைத்து மாணவர்களின் மெசேஜிலும் இணையும்)",
                 placeholder="எ.கா: Next Mock Test on Sunday 10:00 AM",
