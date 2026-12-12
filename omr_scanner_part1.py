@@ -878,24 +878,26 @@ def upsert_scan_record(
     test_dir, history_file, scan_id, reg_no, cand_name,
     summary, annotated_img, name_strip_img, settings_sig
 ):
+    """ஒரே Spot ID-ல் இருவர் எழுதியிருந்தாலும் பழைய பதிவை அழிக்காமல் தனித்தனியாகச் சேமிக்கும்."""
     records = load_history(history_file)
 
     effective_id = scan_id
     matched_idx = None
     prev_rec_snapshot = None
+    same_spot_existing = None
 
+    # 1. அதே image hash (அதே போட்டோ) ஏற்கனவே இருந்தால் மட்டும் அதன் மீது புதுப்பிக்கும்
     for idx, rec in enumerate(records):
         if rec["id"] == scan_id:
             matched_idx = idx
             prev_rec_snapshot = dict(rec)
             break
 
+    # 2. வேறு போட்டோ, ஆனால் அதே Spot ID / Reg No ஏற்கனவே இருந்தால் Replace செய்யாமல் எச்சரிக்கை மட்டும் தரும்
     if matched_idx is None and reg_no:
-        for idx, rec in enumerate(records):
+        for rec in records:
             if rec.get("Reg No", "").strip().upper() == reg_no.upper():
-                matched_idx = idx
-                prev_rec_snapshot = dict(rec)
-                effective_id = rec["id"]
+                same_spot_existing = dict(rec)
                 break
 
     img_filename = f"scan_{effective_id}.jpg"
@@ -961,14 +963,22 @@ def upsert_scan_record(
 
         records[matched_idx] = new_record
         dup_info = {
+            "type": "same_image",
             "reg_no": new_record["Reg No"] or "-",
             "name": new_record["Candidate Name"] or "பெயர் உள்ளிடவில்லை",
             "prev_time": prev_rec_snapshot.get("Scanned Time", "-"),
             "prev_marks": prev_rec_snapshot.get("Total Marks", 0),
-            "prev_correct": prev_rec_snapshot.get("Correct", 0),
         }
     else:
         records.insert(0, new_record)
+        if same_spot_existing is not None:
+            dup_info = {
+                "type": "same_spot_id",
+                "reg_no": reg_no,
+                "name": same_spot_existing.get("Candidate Name") or "பெயர் உள்ளிடவில்லை",
+                "prev_time": same_spot_existing.get("Scanned Time", "-"),
+                "prev_marks": same_spot_existing.get("Total Marks", 0),
+            }
 
     save_history(history_file, records)
     return new_record, dup_info
@@ -2161,8 +2171,15 @@ def format_record_title(rec):
 
 
 def format_duplicate_alert_text(dup_info, new_marks):
+    if dup_info.get("type") == "same_spot_id":
+        return (
+            f"⚠️ **ஒரே Spot ID எச்சரிக்கை ({dup_info['reg_no']})!** இதே Spot ID-ல் "
+            f"**{dup_info['name']}** ({dup_info['prev_time']}, மதிப்பெண்: **{dup_info['prev_marks']}**) "
+            f"ஏற்கனவே சேமிக்கப்பட்டுள்ளார். பழைய பதிவை அழிக்காமல் இது **புதிய தனிப் பதிவாக** சேமிக்கப்பட்டுள்ளது — "
+            f"இருவரும் வேறு வேறு தேர்வர்கள் என்றால், கீழே உள்ள **Reg / Spot ID** பெட்டியில் எடிட் செய்து (எ.கா: `{dup_info['reg_no']}-2`) Save செய்யவும்."
+        )
     return (
-        f"⚠️ **Duplicate Scan எச்சரிக்கை!** இந்த OMR தாள் "
+        f"⚠️ **Duplicate Photo எச்சரிக்கை!** இதே OMR படம் "
         f"(**ID:** {dup_info['reg_no']} | **பெயர்:** {dup_info['name']}) "
         f"ஏற்கனவே **{dup_info['prev_time']}** அன்று ஸ்கேன் செய்யப்பட்டுள்ளது "
         f"(முந்தைய மதிப்பெண்: **{dup_info['prev_marks']}** → புதிய மதிப்பெண்: **{new_marks}**). "
@@ -2360,7 +2377,9 @@ def process_image_bytes(raw_bytes):
 
     reg_no = bc_data.get("reg_no", "").strip()
     cand_name = bc_data.get("name", "").strip()
-    scan_id = f"bc_{reg_no}" if reg_no else hashlib.md5(raw_bytes).hexdigest()[:12]
+    # ஒவ்வொரு ஸ்கேன் படத்திற்கும் தனித்துவமான ID (ஒரே Spot ID-ல் இருவர் எழுதினாலும் Replace ஆகாது)
+    img_hash = hashlib.md5(raw_bytes).hexdigest()[:12]
+    scan_id = f"{reg_no}_{img_hash}" if reg_no else img_hash
 
     rec, dup_info = upsert_scan_record(
         TEST_DIR, HISTORY_FILE, scan_id, reg_no, cand_name,
@@ -2392,7 +2411,7 @@ def expand_uploaded_files_to_images(uploaded_files):
             if pdf_md5 not in st.session_state.pdf_pages_cache:
                 try:
                     doc = fitz.open(stream=raw_b, filetype="pdf")
-                    zoom = 200.0 / 72.0  # 200 DPI பார்கோட் மற்றும் OMR தெளிவிற்கு
+                    zoom = 200.0 / 72.0
                     mat = fitz.Matrix(zoom, zoom)
                     pages_bytes = []
                     for page_idx in range(len(doc)):
@@ -2425,7 +2444,7 @@ def render_inline_details_editor(rec, key_prefix):
     with col_form:
         reg_val = rec.get("Reg No", "").strip()
         if reg_val:
-            st.caption(f"✅ Auto-Detected ID: **{reg_val}**")
+            st.caption(f"✅ ID: **{reg_val}** (தேவைப்பட்டால் கீழே மேனுவலாக எடிட் செய்யலாம்)")
         else:
             st.caption("⚠️ Barcode தெளிவாகப் படிக்கப்படவில்லை — கீழே Reg / Spot ID-ஐ உள்ளிடவும்.")
 
@@ -2659,7 +2678,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
             prog.progress(i_f / len(need_scan_files), text=f"Scanned {i_f}/{len(need_scan_files)}: {label_name}")
         prog.empty()
         if any_dup:
-            st.toast("⚠️ Duplicate Scan! இந்த OMR தாள் ஏற்கனவே ஸ்கேன் செய்யப்பட்டுள்ளது.", icon="⚠️")
+            st.toast("⚠️ ஒரே Spot ID / Duplicate Scan கண்டறியப்பட்டுள்ளது.", icon="⚠️")
 
     current_valid_ids = []
     for label_name, raw_b in expanded_items:
@@ -2672,9 +2691,14 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
             if cached_entry.get("dup"):
                 d_inf = cached_entry["dup"]
                 batch_dup_lookup[sid] = d_inf
-                batch_dup_summaries.append(
-                    f"**{d_inf['reg_no']}** ({d_inf['name']} — முன்பு: {d_inf['prev_time']}, {d_inf['prev_marks']} Marks)"
-                )
+                if d_inf.get("type") == "same_spot_id":
+                    batch_dup_summaries.append(
+                        f"**{d_inf['reg_no']}** — இதே Spot ID-ல் **{d_inf['name']}** ({d_inf['prev_marks']} Marks) ஏற்கனவே உள்ளார்; இது தனிப் பதிவாகச் சேமிக்கப்பட்டுள்ளது (ID-ஐ கீழே எடிட் செய்யலாம்)."
+                    )
+                else:
+                    batch_dup_summaries.append(
+                        f"**{d_inf['reg_no']}** ({d_inf['name']} — முன்பு: {d_inf['prev_time']}, {d_inf['prev_marks']} Marks)"
+                    )
         else:
             failed_names.append(label_name)
 
@@ -2688,7 +2712,6 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
             ordered_ids.append(sid)
     st.session_state[order_state_key] = ordered_ids
 
-    # புதிதாக ஸ்கேன் செய்த Sheet-க்கு (அல்லது புதிய PDF-ன் முதல் பக்கத்திற்கு) நேரடியாகத் தாவுதல்
     if newly_evaluated_ids and ordered_ids:
         first_new_id = newly_evaluated_ids[0]
         if first_new_id in ordered_ids:
@@ -2702,8 +2725,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
 
     if batch_dup_summaries:
         st.warning(
-            f"⚠️ **Duplicate Scan எச்சரிக்கை ({len(batch_dup_summaries)} தாள்):** "
-            f"கீழே உள்ள OMR தாள்கள் ஏற்கனவே ஸ்கேன் செய்யப்பட்டவை (மீண்டும் சேர்க்கப்படாமல் புதுப்பிக்கப்பட்டுள்ளன):\n\n"
+            f"⚠️ **கவனத்திற்கு ({len(batch_dup_summaries)} தாள்):**\n\n"
             + "\n".join(f"- {line}" for line in batch_dup_summaries)
         )
 
