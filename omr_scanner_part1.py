@@ -13,6 +13,14 @@ from datetime import datetime
 from itertools import combinations
 from urllib.parse import quote
 
+try:
+    import pymupdf as fitz
+except ImportError:
+    try:
+        import fitz
+    except ImportError:
+        fitz = None
+
 st.set_page_config(page_title="TNPSC Barcode OMR Generator & Scanner", layout="wide")
 
 GLOBAL_LAYOUT_FILE = "omr_part1_layout.json"
@@ -1004,10 +1012,10 @@ def clear_test_history(test_dir, history_file):
 
 
 # ==========================================================
-# Silent Uploader Capture Attribute Controllers (No Extra Buttons)
+# Silent Uploader Capture Attribute Controller (No Extra Buttons)
 # ==========================================================
 def sync_uploader_capture_attribute(enable_camera):
-    """கூடுதல் பட்டன் இல்லாமல், மேலே உள்ள Uploader-ல் மட்டும் கேமரா/கேலரி அமைப்பை இயக்கும்."""
+    """கூடுதல் பட்டன் இல்லாமல், மேலே உள்ள Uploader-ல் மட்டும் கேமரா/கேலரி-PDF அமைப்பை இயக்கும்."""
     flag_js = "true" if enable_camera else "false"
     script_html = f"""
     <!DOCTYPE html>
@@ -1024,7 +1032,7 @@ def sync_uploader_capture_attribute(enable_camera):
                 inp.setAttribute("accept", "image/*");
                 inp.setAttribute("capture", "environment");
               }} else {{
-                inp.setAttribute("accept", "image/jpeg,image/png,image/jpg");
+                inp.setAttribute("accept", "image/jpeg,image/png,image/jpg,application/pdf,.pdf");
                 inp.removeAttribute("capture");
               }}
             }}
@@ -1074,7 +1082,6 @@ def build_whatsapp_result_url(rec, test_name, exam_date="", rank=None, total_q=2
         f"Correct: {rec['Correct']} | Wrong: {rec['Total Incorrect']} | Unanswered: {rec['Unanswered']}"
         f"{note_line}"
     )
-    # web.whatsapp.com/send நேரடியாக ஒரே WhatsApp Web Tab-க்குள் திறக்க உதவும்
     return f"https://web.whatsapp.com/send?phone={phone}&text={quote(msg)}"
 
 
@@ -2312,7 +2319,7 @@ st.info(
 )
 
 # ==========================================================
-# Persistent 4-Tab Navigation: HD Camera | Gallery Upload | Saved Scans | Generate Custom OMR
+# Persistent 4-Tab Navigation: HD Camera | Gallery / PDF Upload | Saved Scans | Generate Custom OMR
 # ==========================================================
 NAV_OPTIONS = ["hd_cam", "gallery", "saved", "gen"]
 if "active_nav_tab" not in st.session_state or st.session_state.active_nav_tab not in NAV_OPTIONS:
@@ -2323,7 +2330,7 @@ def _format_nav_label(tab_key):
     if tab_key == "hd_cam":
         return "📸 HD Camera"
     elif tab_key == "gallery":
-        return "📁 Gallery Upload"
+        return "📁 Gallery / PDF Upload"
     elif tab_key == "saved":
         return f"📂 Saved Scans ({len(saved_records)})"
     return "🖨️ Generate Custom OMR"
@@ -2343,6 +2350,8 @@ st.divider()
 def process_image_bytes(raw_bytes):
     file_bytes = np.frombuffer(raw_bytes, dtype=np.uint8)
     img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+    if img is None:
+        return None, None
     summary, annotated_img, name_strip_img, bc_data = evaluate_omr(
         img, answer_key, ACTIVE_LAYOUT, candidates_lookup, eval_q_count, print_mode, sensitivity, marks_per_q
     )
@@ -2358,6 +2367,52 @@ def process_image_bytes(raw_bytes):
         summary, annotated_img, name_strip_img, settings_sig
     )
     return rec, dup_info
+
+
+def expand_uploaded_files_to_images(uploaded_files):
+    """JPG, PNG படங்களையும், Multi-Page PDF பக்கங்களையும் 200 DPI PNG படங்களாக விரித்துத் தரும்."""
+    if "pdf_pages_cache" not in st.session_state:
+        st.session_state.pdf_pages_cache = {}
+
+    expanded_items = []
+    pdf_errors = []
+
+    for f_obj in uploaded_files:
+        fname = f_obj.name
+        raw_b = f_obj.getvalue()
+
+        if fname.lower().endswith(".pdf"):
+            if fitz is None:
+                pdf_errors.append(
+                    f"**{fname}**: PDF ஸ்கேன் செய்ய `pymupdf` தொகுப்பு தேவை (`python -m pip install pymupdf`)."
+                )
+                continue
+
+            pdf_md5 = hashlib.md5(raw_b).hexdigest()
+            if pdf_md5 not in st.session_state.pdf_pages_cache:
+                try:
+                    doc = fitz.open(stream=raw_b, filetype="pdf")
+                    zoom = 200.0 / 72.0  # 200 DPI பார்கோட் மற்றும் OMR தெளிவிற்கு
+                    mat = fitz.Matrix(zoom, zoom)
+                    pages_bytes = []
+                    for page_idx in range(len(doc)):
+                        page = doc.load_page(page_idx)
+                        pix = page.get_pixmap(matrix=mat, alpha=False)
+                        pages_bytes.append(pix.tobytes("png"))
+                    doc.close()
+                    st.session_state.pdf_pages_cache[pdf_md5] = pages_bytes
+                except Exception as err:
+                    pdf_errors.append(f"**{fname}**: PDF கோப்பைப் படிக்க முடியவில்லை ({err}).")
+                    continue
+
+            cached_pages = st.session_state.pdf_pages_cache.get(pdf_md5, [])
+            total_p = len(cached_pages)
+            for p_idx, page_png in enumerate(cached_pages, start=1):
+                expanded_items.append((f"{fname} (Page {p_idx}/{total_p})", page_png))
+        else:
+            expanded_items.append((fname, raw_b))
+
+    return expanded_items, pdf_errors
 
 
 def render_inline_details_editor(rec, key_prefix):
@@ -2560,7 +2615,7 @@ def render_swipeable_result_carousel(
 
 
 def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key, carousel_prefix):
-    """HD Camera மற்றும் Gallery Upload ஆகிய இரண்டு Tab-களுக்கும் பொதுவான Batch Scanner & Auto-Jump இயந்திரம்."""
+    """HD Camera மற்றும் Gallery / Multi-Page PDF Upload ஆகிய இரண்டிற்கும் பொதுவான Batch Scanner இயந்திரம்."""
     if "upload_scan_cache" not in st.session_state:
         st.session_state.upload_scan_cache = {}
 
@@ -2571,22 +2626,28 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
         st.session_state[order_state_key] = []
         return False
 
+    expanded_items, pdf_errors = expand_uploaded_files_to_images(uploaded_files)
+    for err_msg in pdf_errors:
+        st.error(err_msg)
+
+    if not expanded_items:
+        return False
+
     failed_names = []
     need_scan_files = []
     batch_dup_lookup = {}
     batch_dup_summaries = []
     newly_evaluated_ids = []
 
-    for f_obj in uploaded_files:
-        raw_b = f_obj.getvalue()
+    for label_name, raw_b in expanded_items:
         c_key = f"{cache_key_prefix}_{settings_sig}_{hashlib.md5(raw_b).hexdigest()}"
         if c_key not in st.session_state.upload_scan_cache:
-            need_scan_files.append((f_obj.name, raw_b, c_key))
+            need_scan_files.append((label_name, raw_b, c_key))
 
     if need_scan_files:
         prog = st.progress(0, text="OMR தாள்கள் ஸ்கேன் செய்யப்படுகின்றன...")
         any_dup = False
-        for i_f, (fname, raw_b, c_key) in enumerate(need_scan_files, start=1):
+        for i_f, (label_name, raw_b, c_key) in enumerate(need_scan_files, start=1):
             rec_new, dup_info = process_image_bytes(raw_b)
             if rec_new:
                 st.session_state.upload_scan_cache[c_key] = {"id": rec_new["id"], "dup": dup_info}
@@ -2595,14 +2656,13 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
                     any_dup = True
             else:
                 st.session_state.upload_scan_cache[c_key] = None
-            prog.progress(i_f / len(need_scan_files), text=f"Scanned {i_f}/{len(need_scan_files)}: {fname}")
+            prog.progress(i_f / len(need_scan_files), text=f"Scanned {i_f}/{len(need_scan_files)}: {label_name}")
         prog.empty()
         if any_dup:
             st.toast("⚠️ Duplicate Scan! இந்த OMR தாள் ஏற்கனவே ஸ்கேன் செய்யப்பட்டுள்ளது.", icon="⚠️")
 
     current_valid_ids = []
-    for f_obj in uploaded_files:
-        raw_b = f_obj.getvalue()
+    for label_name, raw_b in expanded_items:
         c_key = f"{cache_key_prefix}_{settings_sig}_{hashlib.md5(raw_b).hexdigest()}"
         cached_entry = st.session_state.upload_scan_cache.get(c_key)
         if cached_entry and cached_entry.get("id"):
@@ -2616,7 +2676,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
                     f"**{d_inf['reg_no']}** ({d_inf['name']} — முன்பு: {d_inf['prev_time']}, {d_inf['prev_marks']} Marks)"
                 )
         else:
-            failed_names.append(f_obj.name)
+            failed_names.append(label_name)
 
     ordered_ids = [sid for sid in st.session_state[order_state_key] if sid in current_valid_ids]
     for sid in newly_evaluated_ids:
@@ -2628,12 +2688,17 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
             ordered_ids.append(sid)
     st.session_state[order_state_key] = ordered_ids
 
+    # புதிதாக ஸ்கேன் செய்த Sheet-க்கு (அல்லது புதிய PDF-ன் முதல் பக்கத்திற்கு) நேரடியாகத் தாவுதல்
     if newly_evaluated_ids and ordered_ids:
-        st.session_state[f"{carousel_prefix}_idx_{active_test_id}"] = len(ordered_ids) - 1
+        first_new_id = newly_evaluated_ids[0]
+        if first_new_id in ordered_ids:
+            st.session_state[f"{carousel_prefix}_idx_{active_test_id}"] = ordered_ids.index(first_new_id)
+        else:
+            st.session_state[f"{carousel_prefix}_idx_{active_test_id}"] = len(ordered_ids) - 1
         st.session_state[f"saved_carousel_idx_{active_test_id}"] = 0
 
     if failed_names:
-        st.error(f"4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியாத கோப்புகள்: {', '.join(failed_names)}")
+        st.error(f"4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியாத கோப்புகள் / பக்கங்கள்: {', '.join(failed_names)}")
 
     if batch_dup_summaries:
         st.warning(
@@ -2661,7 +2726,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
 
 
 # ==========================================================
-# View 1: HD Camera Tab (Uploader Only — No Green Button)
+# View 1: HD Camera Tab (Uploader Only — Direct Rear Camera)
 # ==========================================================
 if active_nav == "hd_cam":
     if not answer_key:
@@ -2694,7 +2759,7 @@ if active_nav == "hd_cam":
                 st.rerun()
 
 # ==========================================================
-# View 2: Gallery Upload Tab (Multi-Photo Gallery Picker)
+# View 2: Gallery / Multi-Page PDF Upload Tab
 # ==========================================================
 elif active_nav == "gallery":
     if not answer_key:
@@ -2706,8 +2771,8 @@ elif active_nav == "gallery":
             st.session_state.gallery_reset_counter = 0
 
         gallery_files = st.file_uploader(
-            f"Select OMR Photos from Gallery / Files for '{active_test_name}' (JPG/PNG)",
-            type=["jpg", "jpeg", "png"],
+            f"Select OMR Photos or Multi-Page PDFs for '{active_test_name}' (JPG / PNG / PDF)",
+            type=["jpg", "jpeg", "png", "pdf"],
             accept_multiple_files=True,
             key=f"gallery_uploader_{active_test_id}_{st.session_state.gallery_reset_counter}"
         )
@@ -2720,7 +2785,7 @@ elif active_nav == "gallery":
         )
 
         if has_gal_results:
-            if st.button("🧹 Clear Gallery Batch View (Keep All Saved Scans)", use_container_width=True):
+            if st.button("🧹 Clear Gallery / PDF Batch View (Keep All Saved Scans)", use_container_width=True):
                 st.session_state.gallery_reset_counter += 1
                 st.session_state[f"gallery_batch_order_{active_test_id}"] = []
                 st.session_state[f"gallery_carousel_idx_{active_test_id}"] = 0
