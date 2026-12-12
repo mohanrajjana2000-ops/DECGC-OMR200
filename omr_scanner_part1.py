@@ -1,4 +1,4 @@
-﻿import streamlit as st
+import streamlit as st
 import streamlit.components.v1 as components
 import cv2
 import numpy as np
@@ -437,7 +437,7 @@ def build_omr_base_layout_and_svg(
     _svg_text(
         base_svg, 105.0, 12.3,
         f"{exam_subtitle}  ({total_q} Questions)",
-        size=2.30, color=accent_color, anchor="middle", bold=True
+        size=2.25, color=accent_color, anchor="middle", bold=True
     )
     _svg_text(
         base_svg, 105.0, 15.5,
@@ -727,7 +727,7 @@ def load_tests_index():
                     return tests
         except Exception:
             pass
-    default_test = [{"id": "exam_test_1", "name": "Mock Test 1"}]
+    default_test = [{"id": "exam_test_1", "name": "Mock Test 1", "exam_date": ""}]
     save_tests_index(default_test)
     os.makedirs(os.path.join(TESTS_ROOT, "exam_test_1"), exist_ok=True)
     return default_test
@@ -738,16 +738,29 @@ def save_tests_index(tests):
         json.dump(tests, f, indent=2, ensure_ascii=False)
 
 
-def create_new_test(test_name):
+def create_new_test(test_name, exam_date=""):
     tests = load_tests_index()
     clean_name = test_name.strip()
     if not clean_name:
         return None
     test_id = f"test_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:18]}"
     os.makedirs(os.path.join(TESTS_ROOT, test_id), exist_ok=True)
-    tests.append({"id": test_id, "name": clean_name})
+    tests.append({
+        "id": test_id,
+        "name": clean_name,
+        "exam_date": str(exam_date or "").strip()
+    })
     save_tests_index(tests)
     return test_id
+
+
+def update_test_exam_date(test_id, new_exam_date):
+    tests = load_tests_index()
+    for t in tests:
+        if t["id"] == test_id:
+            t["exam_date"] = str(new_exam_date or "").strip()
+            break
+    save_tests_index(tests)
 
 
 def delete_test(test_id):
@@ -757,7 +770,7 @@ def delete_test(test_id):
     if os.path.exists(test_dir):
         shutil.rmtree(test_dir, ignore_errors=True)
     if not remaining:
-        remaining = [{"id": "exam_test_1", "name": "Mock Test 1"}]
+        remaining = [{"id": "exam_test_1", "name": "Mock Test 1", "exam_date": ""}]
         os.makedirs(os.path.join(TESTS_ROOT, "exam_test_1"), exist_ok=True)
     save_tests_index(remaining)
     return remaining[0]["id"]
@@ -859,9 +872,27 @@ def upsert_scan_record(
 ):
     records = load_history(history_file)
 
-    img_filename = f"scan_{scan_id}.jpg"
-    strip_filename = f"name_{scan_id}.jpg"
-    audit_filename = f"audit_{scan_id}.csv"
+    effective_id = scan_id
+    matched_idx = None
+    prev_rec_snapshot = None
+
+    for idx, rec in enumerate(records):
+        if rec["id"] == scan_id:
+            matched_idx = idx
+            prev_rec_snapshot = dict(rec)
+            break
+
+    if matched_idx is None and reg_no:
+        for idx, rec in enumerate(records):
+            if rec.get("Reg No", "").strip().upper() == reg_no.upper():
+                matched_idx = idx
+                prev_rec_snapshot = dict(rec)
+                effective_id = rec["id"]
+                break
+
+    img_filename = f"scan_{effective_id}.jpg"
+    strip_filename = f"name_{effective_id}.jpg"
+    audit_filename = f"audit_{effective_id}.csv"
 
     img_path = os.path.join(test_dir, img_filename)
     strip_path = os.path.join(test_dir, strip_filename)
@@ -883,7 +914,7 @@ def upsert_scan_record(
     pd.DataFrame(summary["Details"]).to_csv(audit_path, index=False)
 
     new_record = {
-        "id": scan_id,
+        "id": effective_id,
         "Reg No": reg_no,
         "Candidate Name": cand_name,
         "Mobile No": summary["Mobile_No"],
@@ -905,30 +936,34 @@ def upsert_scan_record(
         "settings_sig": settings_sig,
     }
 
-    updated = False
-    for idx, rec in enumerate(records):
-        if rec["id"] == scan_id:
-            if not reg_no and rec.get("Reg No"):
-                new_record["Reg No"] = rec["Reg No"]
-            if not cand_name and rec.get("Candidate Name"):
-                new_record["Candidate Name"] = rec["Candidate Name"]
-            if not new_record["Mobile No"] and rec.get("Mobile No"):
-                new_record["Mobile No"] = rec["Mobile No"]
-            if not new_record["Date of Birth"] and rec.get("Date of Birth"):
-                new_record["Date of Birth"] = rec["Date of Birth"]
-            if not new_record["Community"] and rec.get("Community"):
-                new_record["Community"] = rec["Community"]
-            if not new_record["PSTM"] and rec.get("PSTM"):
-                new_record["PSTM"] = rec["PSTM"]
-            records[idx] = new_record
-            updated = True
-            break
+    dup_info = None
+    if matched_idx is not None and prev_rec_snapshot is not None:
+        if not reg_no and prev_rec_snapshot.get("Reg No"):
+            new_record["Reg No"] = prev_rec_snapshot["Reg No"]
+        if not cand_name and prev_rec_snapshot.get("Candidate Name"):
+            new_record["Candidate Name"] = prev_rec_snapshot["Candidate Name"]
+        if not new_record["Mobile No"] and prev_rec_snapshot.get("Mobile No"):
+            new_record["Mobile No"] = prev_rec_snapshot["Mobile No"]
+        if not new_record["Date of Birth"] and prev_rec_snapshot.get("Date of Birth"):
+            new_record["Date of Birth"] = prev_rec_snapshot["Date of Birth"]
+        if not new_record["Community"] and prev_rec_snapshot.get("Community"):
+            new_record["Community"] = prev_rec_snapshot["Community"]
+        if not new_record["PSTM"] and prev_rec_snapshot.get("PSTM"):
+            new_record["PSTM"] = prev_rec_snapshot["PSTM"]
 
-    if not updated:
+        records[matched_idx] = new_record
+        dup_info = {
+            "reg_no": new_record["Reg No"] or "-",
+            "name": new_record["Candidate Name"] or "பெயர் உள்ளிடவில்லை",
+            "prev_time": prev_rec_snapshot.get("Scanned Time", "-"),
+            "prev_marks": prev_rec_snapshot.get("Total Marks", 0),
+            "prev_correct": prev_rec_snapshot.get("Correct", 0),
+        }
+    else:
         records.insert(0, new_record)
 
     save_history(history_file, records)
-    return new_record
+    return new_record, dup_info
 
 
 def update_candidate_info(history_file, scan_id, new_reg, new_name, new_mobile, new_dob, new_comm, new_pstm):
@@ -969,6 +1004,111 @@ def clear_test_history(test_dir, history_file):
 
 
 # ==========================================================
+# HD Camera Direct Rear-Camera Controller
+# ==========================================================
+def render_hd_camera_launch_button(has_scans):
+    """HD Camera Tab-ல் மட்டும் கேலரிக்குப் போகாமல் நேரடியாக பின்புற HD கேமராவைத் திறக்கும்."""
+    btn_label = "📸 Scan Next Sheet (Open HD Camera)" if has_scans else "📸 Open HD Camera to Scan OMR"
+    btn_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <meta charset="utf-8">
+    <style>
+      body {{
+        margin: 0;
+        padding: 2px 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      }}
+      .hd-btn {{
+        width: 100%;
+        border: none;
+        border-radius: 10px;
+        padding: 13px 16px;
+        font-size: 15px;
+        font-weight: 700;
+        color: #ffffff;
+        background: linear-gradient(135deg, #16a34a 0%, #15803d 100%);
+        cursor: pointer;
+        box-shadow: 0 2px 6px rgba(22, 163, 74, 0.25);
+      }}
+      .hd-btn:active {{
+        transform: scale(0.99);
+      }}
+    </style>
+    </head>
+    <body>
+      <button class="hd-btn" onclick="openRearCamera()">{btn_label}</button>
+      <script>
+        function getMainFileInput() {{
+          try {{
+            const inputs = window.parent.document.querySelectorAll('input[type="file"]');
+            for (const inp of inputs) {{
+              if (inp.offsetParent !== null || inp.closest('[data-testid="stFileUploader"]')) {{
+                return inp;
+              }}
+            }}
+            return inputs.length ? inputs[inputs.length - 1] : null;
+          }} catch (e) {{
+            return null;
+          }}
+        }}
+
+        function enforceCameraCapture() {{
+          const inp = getMainFileInput();
+          if (!inp) return;
+          inp.setAttribute("accept", "image/*");
+          inp.setAttribute("capture", "environment");
+        }}
+
+        function openRearCamera() {{
+          enforceCameraCapture();
+          const inp = getMainFileInput();
+          if (inp) inp.click();
+        }}
+
+        enforceCameraCapture();
+        try {{
+          const obs = new MutationObserver(() => enforceCameraCapture());
+          obs.observe(window.parent.document.body, {{ childList: true, subtree: true }});
+        }} catch (e) {{}}
+      </script>
+    </body>
+    </html>
+    """
+    components.html(btn_html, height=54, scrolling=False)
+
+
+def clear_gallery_capture_attribute():
+    """Gallery Upload Tab-ல் கேமரா லாக்கை நீக்கி கேலரி/பைல் தேர்வு திறக்க வைக்கும்."""
+    clear_html = """
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body>
+      <script>
+        function clearCapture() {
+          try {
+            const inputs = window.parent.document.querySelectorAll('input[type="file"]');
+            for (const inp of inputs) {
+              inp.setAttribute("accept", "image/jpeg,image/png,image/jpg");
+              inp.removeAttribute("capture");
+            }
+          } catch (e) {}
+        }
+        clearCapture();
+        try {
+          const obs = new MutationObserver(() => clearCapture());
+          obs.observe(window.parent.document.body, { childList: true, subtree: true });
+        } catch (e) {}
+      </script>
+    </body>
+    </html>
+    """
+    components.html(clear_html, height=0, scrolling=False)
+
+
+# ==========================================================
 # WhatsApp Persistent Sent / Resend Helper Functions
 # ==========================================================
 def normalize_indian_phone(raw_mob):
@@ -976,13 +1116,14 @@ def normalize_indian_phone(raw_mob):
     return f"91{ten}" if ten else ""
 
 
-def build_whatsapp_result_url(rec, test_name, rank=None, total_q=200, marks_per_q=1.5, extra_note=""):
+def build_whatsapp_result_url(rec, test_name, exam_date="", rank=None, total_q=200, marks_per_q=1.5, extra_note=""):
     phone = normalize_indian_phone(rec.get("Mobile No", ""))
     if not phone:
         return None
 
     q_cnt = int(rec.get("Total Questions") or total_q)
     max_marks = round(q_cnt * marks_per_q, 2)
+    date_line = f"*Exam Date:* {exam_date.strip()}\n" if str(exam_date or "").strip() else ""
     reg_line = f"*Reg No:* {rec['Reg No']}\n" if rec.get("Reg No", "").strip() else ""
     name_val = rec.get("Candidate Name", "").strip() or "Candidate"
     rank_line = f"*Rank:* {rank}\n" if rank is not None else ""
@@ -991,6 +1132,7 @@ def build_whatsapp_result_url(rec, test_name, rank=None, total_q=200, marks_per_
     msg = (
         f"*District Employment & Career Guidance Centre, Coimbatore - 29*\n"
         f"*Exam:* {test_name}\n"
+        f"{date_line}"
         f"{reg_line}"
         f"*Name:* {name_val}\n"
         f"{rank_line}"
@@ -1071,7 +1213,7 @@ def render_single_persistent_whatsapp_button(test_id, rec, wa_url):
     components.html(btn_html, height=48, scrolling=False)
 
 
-def render_bulk_whatsapp_launcher(test_id, records, test_name, total_q, marks_per_q, extra_note=""):
+def render_bulk_whatsapp_launcher(test_id, records, test_name, exam_date, total_q, marks_per_q, extra_note=""):
     ranked_sorted = sorted(records, key=lambda x: (x["Total Marks"], x["Correct"]), reverse=True)
     rank_lookup = {r["id"]: idx + 1 for idx, r in enumerate(ranked_sorted)}
 
@@ -1081,6 +1223,7 @@ def render_bulk_whatsapp_launcher(test_id, records, test_name, total_q, marks_pe
         wa_url = build_whatsapp_result_url(
             rec,
             test_name,
+            exam_date=exam_date,
             rank=rank_lookup.get(rec["id"]),
             total_q=total_q,
             marks_per_q=marks_per_q,
@@ -1465,7 +1608,7 @@ def render_bulk_whatsapp_launcher(test_id, records, test_name, total_q, marks_pe
     components.html(html_code, height=panel_height, scrolling=False)
 
 
-def generate_pc_autosender_script(records, test_name, total_q, marks_per_q, extra_note=""):
+def generate_pc_autosender_script(records, test_name, exam_date, total_q, marks_per_q, extra_note=""):
     ranked_sorted = sorted(records, key=lambda x: (x["Total Marks"], x["Correct"]), reverse=True)
     payload_list = []
 
@@ -1475,12 +1618,14 @@ def generate_pc_autosender_script(records, test_name, total_q, marks_per_q, extr
             continue
         q_cnt = int(rec.get("Total Questions") or total_q)
         max_marks = round(q_cnt * marks_per_q, 2)
+        date_line = f"*Exam Date:* {exam_date.strip()}\n" if str(exam_date or "").strip() else ""
         reg_line = f"Reg No: {rec['Reg No']}\n" if rec.get("Reg No", "").strip() else ""
         name_val = rec.get("Candidate Name", "").strip() or "Candidate"
         note_line = f"\n_{extra_note.strip()}_" if extra_note.strip() else ""
         msg = (
             f"*District Employment & Career Guidance Centre, Coimbatore - 29*\n"
             f"*Exam:* {test_name}\n"
+            f"{date_line}"
             f"{reg_line}"
             f"*Name:* {name_val}\n"
             f"*Rank:* {rank_idx}\n"
@@ -2073,6 +2218,16 @@ def format_record_title(rec):
     return " ".join(parts) if parts else f"Scan #{rec.get('id', '')[:6]} (பெயர் உள்ளிடவில்லை)"
 
 
+def format_duplicate_alert_text(dup_info, new_marks):
+    return (
+        f"⚠️ **Duplicate Scan எச்சரிக்கை!** இந்த OMR தாள் "
+        f"(**ID:** {dup_info['reg_no']} | **பெயர்:** {dup_info['name']}) "
+        f"ஏற்கனவே **{dup_info['prev_time']}** அன்று ஸ்கேன் செய்யப்பட்டுள்ளது "
+        f"(முந்தைய மதிப்பெண்: **{dup_info['prev_marks']}** → புதிய மதிப்பெண்: **{new_marks}**). "
+        f"இரண்டு முறை சேர்க்கப்படாமல் பழைய பதிவின் மீது புதுப்பிக்கப்பட்டுள்ளது."
+    )
+
+
 # ==========================================================
 # Sidebar: Test Manager + Answer Key + Question Count Settings
 # ==========================================================
@@ -2081,6 +2236,7 @@ st.title("TNPSC Part-I — Barcode OMR Generator & Scanner")
 tests_list = load_tests_index()
 test_ids = [t["id"] for t in tests_list]
 id_to_name = {t["id"]: t["name"] for t in tests_list}
+id_to_date = {t["id"]: t.get("exam_date", "").strip() for t in tests_list}
 
 if "pending_test_id" in st.session_state:
     st.session_state.test_selector = st.session_state.pop("pending_test_id")
@@ -2093,20 +2249,46 @@ with st.sidebar:
     active_test_id = st.selectbox(
         "Active Test தேர்ந்தெடுக்கவும்",
         options=test_ids,
-        format_func=lambda tid: id_to_name[tid],
+        format_func=lambda tid: f"{id_to_name[tid]} ({id_to_date[tid]})" if id_to_date[tid] else id_to_name[tid],
         key="test_selector"
     )
     active_test_name = id_to_name[active_test_id]
+    active_test_date = id_to_date[active_test_id]
 
-    with st.expander("➕ புதிய Test உருவாக்க / நீக்க"):
+    with st.expander("➕ புதிய Test உருவாக்க / தேதி மாற்ற"):
         new_t_name = st.text_input("புதிய Test பெயர்", placeholder="எ.கா: Mock Test 1")
+        new_t_date = st.date_input(
+            "Date of Examination",
+            value=datetime.now().date(),
+            format="DD/MM/YYYY",
+            key="new_test_exam_date_input"
+        )
         if st.button("Create New Test", type="primary", use_container_width=True):
             if new_t_name.strip():
-                created_id = create_new_test(new_t_name)
+                formatted_exam_date = new_t_date.strftime("%d-%m-%Y")
+                created_id = create_new_test(new_t_name, exam_date=formatted_exam_date)
                 st.session_state.pending_test_id = created_id
                 st.rerun()
             else:
                 st.warning("Test பெயரை டைப் செய்யவும்.")
+
+        st.divider()
+        st.caption(f"📅 **{active_test_name}** — தேர்வுத் தேதி மாற்ற:")
+        try:
+            default_edit_dt = datetime.strptime(active_test_date, "%d-%m-%Y").date() if active_test_date else datetime.now().date()
+        except Exception:
+            default_edit_dt = datetime.now().date()
+
+        edit_t_date = st.date_input(
+            "Exam Date",
+            value=default_edit_dt,
+            format="DD/MM/YYYY",
+            key=f"edit_exam_date_{active_test_id}"
+        )
+        if st.button("Update Exam Date", use_container_width=True, key=f"btn_upd_date_{active_test_id}"):
+            update_test_exam_date(active_test_id, edit_t_date.strftime("%d-%m-%Y"))
+            st.toast("தேர்வுத் தேதி புதுப்பிக்கப்பட்டது!")
+            st.rerun()
 
         if len(tests_list) > 1:
             st.divider()
@@ -2187,25 +2369,26 @@ settings_sig = f"{active_test_id}_{key_hash}_{MAX_LAYOUT_Q}_{eval_q_count}_{prin
 saved_records = load_history(HISTORY_FILE)
 pending_count = sum(1 for r in saved_records if not r.get("Candidate Name", "").strip())
 
+date_banner_part = f"  |  **Exam Date:** {active_test_date}" if active_test_date else ""
 st.info(
-    f"**Active Test:** {active_test_name} ({eval_q_count} / {MAX_LAYOUT_Q} Questions)  |  "
+    f"**Active Test:** {active_test_name}{date_banner_part} ({eval_q_count} / {MAX_LAYOUT_Q} Questions)  |  "
     f"**Total Scanned:** {len(saved_records)}  |  "
     f"**Pending Name Entry:** {pending_count}"
 )
 
 # ==========================================================
-# Persistent Tab Navigation (Delete / Rerun செய்தாலும் அதே பக்கத்தில் நிற்கும்)
+# Persistent 4-Tab Navigation: HD Camera | Gallery Upload | Saved Scans | Generate Custom OMR
 # ==========================================================
-NAV_OPTIONS = ["cam", "upload", "saved", "gen"]
+NAV_OPTIONS = ["hd_cam", "gallery", "saved", "gen"]
 if "active_nav_tab" not in st.session_state or st.session_state.active_nav_tab not in NAV_OPTIONS:
-    st.session_state.active_nav_tab = "cam"
+    st.session_state.active_nav_tab = "hd_cam"
 
 
 def _format_nav_label(tab_key):
-    if tab_key == "cam":
-        return "📷 Direct Mobile Camera"
-    elif tab_key == "upload":
-        return "📤 Upload / HD Camera"
+    if tab_key == "hd_cam":
+        return "📸 HD Camera"
+    elif tab_key == "gallery":
+        return "📁 Gallery Upload"
     elif tab_key == "saved":
         return f"📂 Saved Scans ({len(saved_records)})"
     return "🖨️ Generate Custom OMR"
@@ -2229,16 +2412,17 @@ def process_image_bytes(raw_bytes):
         img, answer_key, ACTIVE_LAYOUT, candidates_lookup, eval_q_count, print_mode, sensitivity, marks_per_q
     )
     if summary is None:
-        return None
+        return None, None
 
     reg_no = bc_data.get("reg_no", "").strip()
     cand_name = bc_data.get("name", "").strip()
     scan_id = f"bc_{reg_no}" if reg_no else hashlib.md5(raw_bytes).hexdigest()[:12]
 
-    return upsert_scan_record(
+    rec, dup_info = upsert_scan_record(
         TEST_DIR, HISTORY_FILE, scan_id, reg_no, cand_name,
         summary, annotated_img, name_strip_img, settings_sig
     )
+    return rec, dup_info
 
 
 def render_inline_details_editor(rec, key_prefix):
@@ -2312,7 +2496,9 @@ def render_inline_details_editor(rec, key_prefix):
             st.rerun()
 
 
-def render_swipeable_result_carousel(records_list, state_key_prefix, ranked_sorted=None, extra_note="", allow_delete=False):
+def render_swipeable_result_carousel(
+    records_list, state_key_prefix, ranked_sorted=None, extra_note="", allow_delete=False, dup_lookup=None
+):
     total = len(records_list)
     if total == 0:
         return
@@ -2372,6 +2558,9 @@ def render_swipeable_result_carousel(records_list, state_key_prefix, ranked_sort
     )
 
     with st.container(border=True):
+        if dup_lookup and rec["id"] in dup_lookup and dup_lookup[rec["id"]]:
+            st.warning(format_duplicate_alert_text(dup_lookup[rec["id"]], rec["Total Marks"]))
+
         m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Correct", f"{rec['Correct']}/{rec_q}")
         m2.metric("Wrong", rec["Wrong"])
@@ -2385,7 +2574,13 @@ def render_swipeable_result_carousel(records_list, state_key_prefix, ranked_sort
         if ranked_sorted is not None:
             cand_rank = next((i + 1 for i, r in enumerate(ranked_sorted) if r["id"] == rec["id"]), None)
             wa_url = build_whatsapp_result_url(
-                rec, active_test_name, rank=cand_rank, total_q=rec_q, marks_per_q=marks_per_q, extra_note=extra_note
+                rec,
+                active_test_name,
+                exam_date=active_test_date,
+                rank=cand_rank,
+                total_q=rec_q,
+                marks_per_q=marks_per_q,
+                extra_note=extra_note
             )
             render_single_persistent_whatsapp_button(active_test_id, rec, wa_url)
 
@@ -2429,111 +2624,172 @@ def render_swipeable_result_carousel(records_list, state_key_prefix, ranked_sort
                     st.rerun()
 
 
-# ==========================================================
-# View 1: Direct Mobile Camera
-# ==========================================================
-if active_nav == "cam":
-    if not answer_key:
-        st.warning(f"இடதுபுற Menu (>>) திறந்து '{active_test_name}'-க்கான Answer Key CSV-ஐ Upload செய்யவும்.")
-    else:
-        cam_photo = st.camera_input(
-            f"OMR தாளைப் போட்டோ எடுக்கவும் ({active_test_name})",
-            key=f"cam_input_{active_test_id}"
+def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key, carousel_prefix):
+    """HD Camera மற்றும் Gallery Upload ஆகிய இரண்டு Tab-களுக்கும் பொதுவான Batch Scanner & Auto-Jump இயந்திரம்."""
+    if "upload_scan_cache" not in st.session_state:
+        st.session_state.upload_scan_cache = {}
+
+    if order_state_key not in st.session_state:
+        st.session_state[order_state_key] = []
+
+    if not uploaded_files:
+        st.session_state[order_state_key] = []
+        return False
+
+    failed_names = []
+    need_scan_files = []
+    batch_dup_lookup = {}
+    batch_dup_summaries = []
+    newly_evaluated_ids = []
+
+    for f_obj in uploaded_files:
+        raw_b = f_obj.getvalue()
+        c_key = f"{cache_key_prefix}_{settings_sig}_{hashlib.md5(raw_b).hexdigest()}"
+        if c_key not in st.session_state.upload_scan_cache:
+            need_scan_files.append((f_obj.name, raw_b, c_key))
+
+    if need_scan_files:
+        prog = st.progress(0, text="OMR தாள்கள் ஸ்கேன் செய்யப்படுகின்றன...")
+        any_dup = False
+        for i_f, (fname, raw_b, c_key) in enumerate(need_scan_files, start=1):
+            rec_new, dup_info = process_image_bytes(raw_b)
+            if rec_new:
+                st.session_state.upload_scan_cache[c_key] = {"id": rec_new["id"], "dup": dup_info}
+                newly_evaluated_ids.append(rec_new["id"])
+                if dup_info is not None:
+                    any_dup = True
+            else:
+                st.session_state.upload_scan_cache[c_key] = None
+            prog.progress(i_f / len(need_scan_files), text=f"Scanned {i_f}/{len(need_scan_files)}: {fname}")
+        prog.empty()
+        if any_dup:
+            st.toast("⚠️ Duplicate Scan! இந்த OMR தாள் ஏற்கனவே ஸ்கேன் செய்யப்பட்டுள்ளது.", icon="⚠️")
+
+    current_valid_ids = []
+    for f_obj in uploaded_files:
+        raw_b = f_obj.getvalue()
+        c_key = f"{cache_key_prefix}_{settings_sig}_{hashlib.md5(raw_b).hexdigest()}"
+        cached_entry = st.session_state.upload_scan_cache.get(c_key)
+        if cached_entry and cached_entry.get("id"):
+            sid = cached_entry["id"]
+            if sid not in current_valid_ids:
+                current_valid_ids.append(sid)
+            if cached_entry.get("dup"):
+                d_inf = cached_entry["dup"]
+                batch_dup_lookup[sid] = d_inf
+                batch_dup_summaries.append(
+                    f"**{d_inf['reg_no']}** ({d_inf['name']} — முன்பு: {d_inf['prev_time']}, {d_inf['prev_marks']} Marks)"
+                )
+        else:
+            failed_names.append(f_obj.name)
+
+    ordered_ids = [sid for sid in st.session_state[order_state_key] if sid in current_valid_ids]
+    for sid in newly_evaluated_ids:
+        if sid in ordered_ids:
+            ordered_ids.remove(sid)
+        ordered_ids.append(sid)
+    for sid in current_valid_ids:
+        if sid not in ordered_ids:
+            ordered_ids.append(sid)
+    st.session_state[order_state_key] = ordered_ids
+
+    if newly_evaluated_ids and ordered_ids:
+        st.session_state[f"{carousel_prefix}_idx_{active_test_id}"] = len(ordered_ids) - 1
+        st.session_state[f"saved_carousel_idx_{active_test_id}"] = 0
+
+    if failed_names:
+        st.error(f"4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியாத கோப்புகள்: {', '.join(failed_names)}")
+
+    if batch_dup_summaries:
+        st.warning(
+            f"⚠️ **Duplicate Scan எச்சரிக்கை ({len(batch_dup_summaries)} தாள்):** "
+            f"கீழே உள்ள OMR தாள்கள் ஏற்கனவே ஸ்கேன் செய்யப்பட்டவை (மீண்டும் சேர்க்கப்படாமல் புதுப்பிக்கப்பட்டுள்ளன):\n\n"
+            + "\n".join(f"- {line}" for line in batch_dup_summaries)
         )
 
-        if cam_photo is not None:
-            rec = process_image_bytes(cam_photo.getvalue())
-            if rec is None:
-                st.error("4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை. நேராகப் போட்டோ எடுக்கவும்.")
-            else:
-                rec_q = int(rec.get("Total Questions") or eval_q_count)
-                st.success(
-                    f"ID: **{rec['Reg No'] or '-'}**  |  "
-                    f"Name: **{rec['Candidate Name'] or '-'}**  |  "
-                    f"Mobile: **{rec['Mobile No'] or '-'}**  |  "
-                    f"Comm: **{rec['Community'] or '-'}**  |  "
-                    f"PSTM: **{rec['PSTM'] or '-'}**  |  "
-                    f"Marks: **{rec['Total Marks']}** ({rec['Correct']}/{rec_q})"
-                )
+    if ordered_ids:
+        latest_all = load_history(HISTORY_FILE)
+        id_to_rec = {r["id"]: r for r in latest_all}
+        batch_records = [id_to_rec[sid] for sid in ordered_ids if sid in id_to_rec]
 
-                render_inline_details_editor(rec, "cam")
+        if batch_records:
+            ranked_all = sorted(latest_all, key=lambda x: (x["Total Marks"], x["Correct"]), reverse=True)
+            render_swipeable_result_carousel(
+                batch_records,
+                state_key_prefix=carousel_prefix,
+                ranked_sorted=ranked_all,
+                allow_delete=False,
+                dup_lookup=batch_dup_lookup
+            )
+            return True
+    return False
 
-                m1, m2, m3, m4, m5, m6 = st.columns(6)
-                m1.metric("Correct", f"{rec['Correct']}/{rec_q}")
-                m2.metric("Wrong", rec["Wrong"])
-                m3.metric("Double Shaded", rec["Double Shaded"])
-                m4.metric("Option E", rec["Option E"])
-                m5.metric("Unanswered", rec["Unanswered"])
-                m6.metric("Marks", rec["Total Marks"])
-
-                img_path = os.path.join(TEST_DIR, rec["img_file"])
-                if os.path.exists(img_path):
-                    st.image(
-                        img_path,
-                        caption="Green: Correct | Red: Wrong | Orange: Double-Shaded | Blue: Actual Key | Grey: Option E",
-                        use_container_width=True
-                    )
 
 # ==========================================================
-# View 2: Upload / HD Camera (Swipeable 1-by-1 Result Viewer)
+# View 1: HD Camera Tab (Direct Rear HD Camera Capture)
 # ==========================================================
-elif active_nav == "upload":
+if active_nav == "hd_cam":
     if not answer_key:
         st.warning(f"இடதுபுற Menu (>>) திறந்து '{active_test_name}'-க்கான Answer Key CSV-ஐ Upload செய்யவும்.")
     else:
-        omr_files = st.file_uploader(
-            f"Upload OMR Images for '{active_test_name}' (JPG/PNG)",
+        if "hd_cam_reset_counter" not in st.session_state:
+            st.session_state.hd_cam_reset_counter = 0
+
+        hd_cam_files = st.file_uploader(
+            f"Capture OMR Sheet using HD Camera for '{active_test_name}'",
             type=["jpg", "jpeg", "png"],
             accept_multiple_files=True,
-            key=f"omr_uploader_{active_test_id}"
+            key=f"hd_cam_uploader_{active_test_id}_{st.session_state.hd_cam_reset_counter}"
         )
 
-        if omr_files:
-            if "upload_scan_cache" not in st.session_state:
-                st.session_state.upload_scan_cache = {}
+        render_hd_camera_launch_button(has_scans=bool(hd_cam_files))
 
-            batch_ids = []
-            failed_names = []
-            need_scan_files = []
+        has_hd_results = run_batch_scanner_pipeline(
+            uploaded_files=hd_cam_files,
+            cache_key_prefix="hdcam",
+            order_state_key=f"hdcam_batch_order_{active_test_id}",
+            carousel_prefix="hdcam_carousel"
+        )
 
-            for f_obj in omr_files:
-                raw_b = f_obj.getvalue()
-                c_key = f"{settings_sig}_{hashlib.md5(raw_b).hexdigest()}"
-                if c_key not in st.session_state.upload_scan_cache:
-                    need_scan_files.append((f_obj.name, raw_b, c_key))
+        if has_hd_results:
+            if st.button("🧹 Clear HD Camera Session (Keep All Saved Scans)", use_container_width=True):
+                st.session_state.hd_cam_reset_counter += 1
+                st.session_state[f"hdcam_batch_order_{active_test_id}"] = []
+                st.session_state[f"hdcam_carousel_idx_{active_test_id}"] = 0
+                st.rerun()
 
-            if need_scan_files:
-                prog = st.progress(0, text="OMR தாள்கள் ஸ்கேன் செய்யப்படுகின்றன...")
-                for i_f, (fname, raw_b, c_key) in enumerate(need_scan_files, start=1):
-                    rec_new = process_image_bytes(raw_b)
-                    st.session_state.upload_scan_cache[c_key] = rec_new["id"] if rec_new else None
-                    prog.progress(i_f / len(need_scan_files), text=f"Scanned {i_f}/{len(need_scan_files)}: {fname}")
-                prog.empty()
+# ==========================================================
+# View 2: Gallery Upload Tab (Multi-Photo Gallery Picker)
+# ==========================================================
+elif active_nav == "gallery":
+    if not answer_key:
+        st.warning(f"இடதுபுற Menu (>>) திறந்து '{active_test_name}'-க்கான Answer Key CSV-ஐ Upload செய்யவும்.")
+    else:
+        clear_gallery_capture_attribute()
 
-            for f_obj in omr_files:
-                raw_b = f_obj.getvalue()
-                c_key = f"{settings_sig}_{hashlib.md5(raw_b).hexdigest()}"
-                sid = st.session_state.upload_scan_cache.get(c_key)
-                if sid:
-                    batch_ids.append(sid)
-                else:
-                    failed_names.append(f_obj.name)
+        if "gallery_reset_counter" not in st.session_state:
+            st.session_state.gallery_reset_counter = 0
 
-            if failed_names:
-                st.error(f"4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியாத கோப்புகள்: {', '.join(failed_names)}")
+        gallery_files = st.file_uploader(
+            f"Select OMR Photos from Gallery / Files for '{active_test_name}' (JPG/PNG)",
+            type=["jpg", "jpeg", "png"],
+            accept_multiple_files=True,
+            key=f"gallery_uploader_{active_test_id}_{st.session_state.gallery_reset_counter}"
+        )
 
-            latest_all = load_history(HISTORY_FILE)
-            id_to_rec = {r["id"]: r for r in latest_all}
-            batch_records = [id_to_rec[sid] for sid in batch_ids if sid in id_to_rec]
+        has_gal_results = run_batch_scanner_pipeline(
+            uploaded_files=gallery_files,
+            cache_key_prefix="gallery",
+            order_state_key=f"gallery_batch_order_{active_test_id}",
+            carousel_prefix="gallery_carousel"
+        )
 
-            if batch_records:
-                ranked_all = sorted(latest_all, key=lambda x: (x["Total Marks"], x["Correct"]), reverse=True)
-                render_swipeable_result_carousel(
-                    batch_records,
-                    state_key_prefix="upl_carousel",
-                    ranked_sorted=ranked_all,
-                    allow_delete=False
-                )
+        if has_gal_results:
+            if st.button("🧹 Clear Gallery Batch View (Keep All Saved Scans)", use_container_width=True):
+                st.session_state.gallery_reset_counter += 1
+                st.session_state[f"gallery_batch_order_{active_test_id}"] = []
+                st.session_state[f"gallery_carousel_idx_{active_test_id}"] = 0
+                st.rerun()
 
 # ==========================================================
 # View 3: Saved Scans, Bulk WhatsApp & Swipeable Individual Viewer
@@ -2543,7 +2799,8 @@ elif active_nav == "saved":
     if not records:
         st.info(f"'{active_test_name}'-ல் இதுவரை எந்த OMR தாளும் சேமிக்கப்படவில்லை.")
     else:
-        st.subheader(f"{active_test_name} — Exam Results ({len(records)})")
+        header_date_str = f" ({active_test_date})" if active_test_date else ""
+        st.subheader(f"{active_test_name}{header_date_str} — Exam Results ({len(records)})")
 
         for r in records:
             r.setdefault("Reg No", "")
@@ -2563,11 +2820,22 @@ elif active_nav == "saved":
                 key=f"wa_note_{active_test_id}"
             )
             render_bulk_whatsapp_launcher(
-                active_test_id, records, active_test_name, eval_q_count, marks_per_q, extra_note=wa_extra_note
+                active_test_id,
+                records,
+                active_test_name,
+                active_test_date,
+                eval_q_count,
+                marks_per_q,
+                extra_note=wa_extra_note
             )
 
             pc_script_code = generate_pc_autosender_script(
-                records, active_test_name, eval_q_count, marks_per_q, extra_note=wa_extra_note
+                records,
+                active_test_name,
+                active_test_date,
+                eval_q_count,
+                marks_per_q,
+                extra_note=wa_extra_note
             )
             st.download_button(
                 "💻 Download Hands-Free PC Auto-Sender Script (.py)",
@@ -2592,20 +2860,32 @@ elif active_nav == "saved":
             )
 
         export_df = pd.DataFrame(records)
+        if active_test_date:
+            export_df["Exam Date"] = active_test_date
+
+        date_col_part = ["Exam Date"] if active_test_date else []
         if "Rank List" in sort_mode:
             export_df = export_df.sort_values(by=["Total Marks", "Correct"], ascending=[False, False]).reset_index(drop=True)
             export_df.insert(0, "Rank", export_df.index + 1)
-            summary_cols = [
-                "Rank", "Reg No", "Candidate Name", "Mobile No", "Date of Birth", "Community", "PSTM",
-                "Total Questions", "Correct", "Wrong", "Double Shaded", "Total Incorrect",
-                "Option E", "Unanswered", "Total Marks", "Scanned Time"
-            ]
+            summary_cols = (
+                ["Rank", "Reg No", "Candidate Name"]
+                + date_col_part
+                + [
+                    "Mobile No", "Date of Birth", "Community", "PSTM",
+                    "Total Questions", "Correct", "Wrong", "Double Shaded", "Total Incorrect",
+                    "Option E", "Unanswered", "Total Marks", "Scanned Time"
+                ]
+            )
         else:
-            summary_cols = [
-                "Reg No", "Candidate Name", "Mobile No", "Date of Birth", "Community", "PSTM",
-                "Total Questions", "Correct", "Wrong", "Double Shaded", "Total Incorrect",
-                "Option E", "Unanswered", "Total Marks", "Scanned Time"
-            ]
+            summary_cols = (
+                ["Reg No", "Candidate Name"]
+                + date_col_part
+                + [
+                    "Mobile No", "Date of Birth", "Community", "PSTM",
+                    "Total Questions", "Correct", "Wrong", "Double Shaded", "Total Incorrect",
+                    "Option E", "Unanswered", "Total Marks", "Scanned Time"
+                ]
+            )
 
         summary_df = export_df[summary_cols]
         with st.expander("📊 Full Rank List Table & CSV Download", expanded=False):
@@ -2652,6 +2932,12 @@ elif active_nav == "gen":
         "இங்கே உருவாக்கியவுடன் இந்தத் தேர்வின் Scanner-ம் தானாகவே அந்த எண்ணிக்கைக்கு மாறிவிடும்."
     )
 
+    default_omr_subtitle = (
+        f"{active_test_name} ({active_test_date}) — OMR ANSWER SHEET"
+        if active_test_date
+        else f"{active_test_name} — OMR ANSWER SHEET"
+    )
+
     g_col1, g_col2 = st.columns(2)
     with g_col1:
         gen_total_q = int(
@@ -2670,9 +2956,9 @@ elif active_nav == "gen":
             key=f"gen_centre_{active_test_id}"
         )
         gen_exam_subtitle = st.text_input(
-            "Exam Title on OMR Sheet",
-            value=f"{active_test_name} — OMR ANSWER SHEET",
-            key=f"gen_subtitle_{active_test_id}"
+            "Exam Title & Date on OMR Sheet",
+            value=default_omr_subtitle,
+            key=f"gen_subtitle_{active_test_id}_{active_test_date}"
         )
         gen_color_choice = st.radio(
             "OMR Sheet Print Color",
@@ -2758,7 +3044,7 @@ elif active_nav == "gen":
         new_layout, base_svg_str = build_omr_base_layout_and_svg(
             total_questions=gen_total_q,
             centre_title=gen_centre_title.strip() or "District Employment and Career Guidance Centre, Coimbatore - 29",
-            exam_subtitle=gen_exam_subtitle.strip() or f"{active_test_name} — OMR ANSWER SHEET",
+            exam_subtitle=gen_exam_subtitle.strip() or default_omr_subtitle,
             accent_color=accent_hex,
             alt_row_color=alt_hex
         )
