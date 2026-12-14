@@ -43,57 +43,99 @@ TESTS_INDEX_FILE = os.path.join(TESTS_ROOT, "tests_index.json")
 @st.cache_resource
 def get_gdrive_service_and_folder():
     if not GDRIVE_LIBS_OK:
-        return None, ""
+        return None, "", "google-api-python-client / google-auth install ஆகவில்லை."
     try:
-        if "gcp_service_account" not in st.secrets or "DRIVE_FOLDER_ID" not in st.secrets:
-            return None, ""
+        if "gcp_service_account" not in st.secrets:
+            return None, "", "Secrets-ல் [gcp_service_account] காணப்படவில்லை."
+        if "DRIVE_FOLDER_ID" not in st.secrets:
+            return None, "", "Secrets-ல் DRIVE_FOLDER_ID காணப்படவில்லை."
+
         folder_id = str(st.secrets["DRIVE_FOLDER_ID"]).strip()
         if not folder_id:
-            return None, ""
+            return None, "", "DRIVE_FOLDER_ID காலியாக உள்ளது."
+
         creds_dict = dict(st.secrets["gcp_service_account"])
+        if "private_key" in creds_dict and isinstance(creds_dict["private_key"], str):
+            creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
+
         creds = service_account.Credentials.from_service_account_info(
             creds_dict,
             scopes=["https://www.googleapis.com/auth/drive.file"]
         )
         service = build("drive", "v3", credentials=creds, cache_discovery=False)
-        return service, folder_id
-    except Exception:
-        return None, ""
+        return service, folder_id, ""
+    except Exception as e:
+        return None, "", f"{type(e).__name__}: {e}"
 
 
 def gdrive_upsert_bytes(filename, data_bytes, mime_type="application/json"):
-    service, folder_id = get_gdrive_service_and_folder()
+    service, folder_id, init_err = get_gdrive_service_and_folder()
     if service is None or not folder_id:
-        return False, "Secrets not configured"
+        return False, init_err or "Secrets not configured"
     try:
         safe_q_name = filename.replace("'", "\\'")
-        query = f"name = '{safe_q_name}' and '{folder_id}' in parents and trashed = false"
-        res = service.files().list(q=query, fields="files(id, name)", pageSize=1).execute()
+        query = (
+            f"name = '{safe_q_name}' and '{folder_id}' in parents "
+            f"and trashed = false"
+        )
+        res = (
+            service.files()
+            .list(
+                q=query,
+                fields="files(id, name)",
+                pageSize=1,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+        )
         files = res.get("files", [])
         media = MediaIoBaseUpload(io.BytesIO(data_bytes), mimetype=mime_type, resumable=False)
 
         if files:
-            service.files().update(fileId=files[0]["id"], media_body=media).execute()
+            service.files().update(
+                fileId=files[0]["id"],
+                media_body=media,
+                supportsAllDrives=True,
+            ).execute()
         else:
             meta = {"name": filename, "parents": [folder_id]}
-            service.files().create(body=meta, media_body=media, fields="id").execute()
+            service.files().create(
+                body=meta,
+                media_body=media,
+                fields="id",
+                supportsAllDrives=True,
+            ).execute()
         return True, "Synced"
     except Exception as e:
-        return False, str(e)
+        return False, f"{type(e).__name__}: {e}"
 
 
 def gdrive_download_bytes(filename):
-    service, folder_id = get_gdrive_service_and_folder()
+    service, folder_id, _ = get_gdrive_service_and_folder()
     if service is None or not folder_id:
         return None
     try:
         safe_q_name = filename.replace("'", "\\'")
-        query = f"name = '{safe_q_name}' and '{folder_id}' in parents and trashed = false"
-        res = service.files().list(q=query, fields="files(id, name)", pageSize=1).execute()
+        query = (
+            f"name = '{safe_q_name}' and '{folder_id}' in parents "
+            f"and trashed = false"
+        )
+        res = (
+            service.files()
+            .list(
+                q=query,
+                fields="files(id, name)",
+                pageSize=1,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+        )
         files = res.get("files", [])
         if not files:
             return None
-        request = service.files().get_media(fileId=files[0]["id"])
+        request = service.files().get_media(fileId=files[0]["id"], supportsAllDrives=True)
         fh = io.BytesIO()
         downloader = MediaIoBaseDownload(fh, request)
         done = False
@@ -105,21 +147,21 @@ def gdrive_download_bytes(filename):
 
 
 def sync_test_to_gdrive(test_id, test_name, exam_date, records):
-    """Test-ன் JSON மற்றும் Excel/CSV முடிவுகளை Google Drive-ல் நிரந்தரமாகச் சேமிக்கும்."""
-    service, _ = get_gdrive_service_and_folder()
+    service, _, init_err = get_gdrive_service_and_folder()
     if service is None:
-        return False
+        return False, init_err or "Secrets not configured"
 
-    # 1. Tests Index Backup
     if os.path.exists(TESTS_INDEX_FILE):
         with open(TESTS_INDEX_FILE, "rb") as f:
-            gdrive_upsert_bytes("omr_tests_index.json", f.read(), "application/json")
+            ok_idx, err_idx = gdrive_upsert_bytes("omr_tests_index.json", f.read(), "application/json")
+            if not ok_idx:
+                return False, err_idx
 
-    # 2. Full History JSON Backup (Auto-Restore-க்குப் பயன்படும்)
     hist_bytes = json.dumps(records, indent=2, ensure_ascii=False).encode("utf-8")
-    ok_json, _ = gdrive_upsert_bytes(f"backup_{test_id}_history.json", hist_bytes, "application/json")
+    ok_json, err_json = gdrive_upsert_bytes(f"backup_{test_id}_history.json", hist_bytes, "application/json")
+    if not ok_json:
+        return False, err_json
 
-    # 3. Clean Rank List CSV (நேரடியாக Google Drive-ல் திறந்து பார்க்க)
     if records:
         df_exp = pd.DataFrame(records)
         if exam_date:
@@ -136,18 +178,19 @@ def sync_test_to_gdrive(test_id, test_name, exam_date, records):
         avail_cols = [c for c in cols if c in df_exp.columns]
         safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in test_name)
         csv_bytes = df_exp[avail_cols].to_csv(index=False).encode("utf-8-sig")
-        gdrive_upsert_bytes(f"{safe_name}_Results.csv", csv_bytes, "text/csv")
+        ok_csv, err_csv = gdrive_upsert_bytes(f"{safe_name}_Results.csv", csv_bytes, "text/csv")
+        if not ok_csv:
+            return False, err_csv
 
-    return ok_json
+    return True, "Synced"
 
 
 def restore_from_gdrive_if_needed():
-    """Streamlit Cloud Restart ஆகி Local கோப்புகள் காலியானால் Google Drive-லிருந்து தானாக மீட்டெடுக்கும்."""
     if st.session_state.get("gdrive_restore_checked"):
         return
     st.session_state["gdrive_restore_checked"] = True
 
-    service, _ = get_gdrive_service_and_folder()
+    service, _, _ = get_gdrive_service_and_folder()
     if service is None:
         return
 
@@ -1053,12 +1096,15 @@ def upsert_scan_record(
     summary, annotated_img, name_strip_img, settings_sig,
     test_id="", test_name="", exam_date=""
 ):
+    """10 இலக்க Mobile Number-ஐ அடிப்படையாகக் கொண்டு Doubling / Duplicate கண்டுபிடிக்கும்."""
     records = load_history(history_file)
 
     effective_id = scan_id
     matched_idx = None
     prev_rec_snapshot = None
-    same_spot_existing = None
+    same_mobile_existing = None
+
+    new_mob_10 = clean_10_digit_mobile(summary.get("Mobile_No", ""))
 
     for idx, rec in enumerate(records):
         if rec["id"] == scan_id:
@@ -1066,10 +1112,11 @@ def upsert_scan_record(
             prev_rec_snapshot = dict(rec)
             break
 
-    if matched_idx is None and reg_no:
+    if matched_idx is None and new_mob_10:
         for rec in records:
-            if rec.get("Reg No", "").strip().upper() == reg_no.upper():
-                same_spot_existing = dict(rec)
+            existing_mob_10 = clean_10_digit_mobile(rec.get("Mobile No", ""))
+            if existing_mob_10 and existing_mob_10 == new_mob_10:
+                same_mobile_existing = dict(rec)
                 break
 
     img_filename = f"scan_{effective_id}.jpg"
@@ -1136,6 +1183,7 @@ def upsert_scan_record(
         records[matched_idx] = new_record
         dup_info = {
             "type": "same_image",
+            "mobile": new_mob_10 or new_record["Mobile No"] or "-",
             "reg_no": new_record["Reg No"] or "-",
             "name": new_record["Candidate Name"] or "பெயர் உள்ளிடவில்லை",
             "prev_time": prev_rec_snapshot.get("Scanned Time", "-"),
@@ -1143,13 +1191,14 @@ def upsert_scan_record(
         }
     else:
         records.insert(0, new_record)
-        if same_spot_existing is not None:
+        if same_mobile_existing is not None:
             dup_info = {
-                "type": "same_spot_id",
-                "reg_no": reg_no,
-                "name": same_spot_existing.get("Candidate Name") or "பெயர் உள்ளிடவில்லை",
-                "prev_time": same_spot_existing.get("Scanned Time", "-"),
-                "prev_marks": same_spot_existing.get("Total Marks", 0),
+                "type": "same_mobile",
+                "mobile": new_mob_10,
+                "reg_no": same_mobile_existing.get("Reg No") or "-",
+                "name": same_mobile_existing.get("Candidate Name") or "பெயர் உள்ளிடவில்லை",
+                "prev_time": same_mobile_existing.get("Scanned Time", "-"),
+                "prev_marks": same_mobile_existing.get("Total Marks", 0),
             }
 
     save_history(history_file, records, test_id=test_id, test_name=test_name, exam_date=exam_date)
@@ -2357,16 +2406,15 @@ def format_record_title(rec):
 
 
 def format_duplicate_alert_text(dup_info, new_marks):
-    if dup_info.get("type") == "same_spot_id":
+    if dup_info.get("type") == "same_mobile":
         return (
-            f"⚠️ **ஒரே Spot ID எச்சரிக்கை ({dup_info['reg_no']})!** இதே Spot ID-ல் "
+            f"⚠️ **ஒரே Mobile Number எச்சரிக்கை ({dup_info['mobile']})!** இதே Mobile Number-ல் "
             f"**{dup_info['name']}** ({dup_info['prev_time']}, மதிப்பெண்: **{dup_info['prev_marks']}**) "
-            f"ஏற்கனவே சேமிக்கப்பட்டுள்ளார். பழைய பதிவை அழிக்காமல் இது **புதிய தனிப் பதிவாக** சேமிக்கப்பட்டுள்ளது — "
-            f"இருவரும் வேறு வேறு தேர்வர்கள் என்றால், கீழே உள்ள **Reg / Spot ID** பெட்டியில் எடிட் செய்து (எ.கா: `{dup_info['reg_no']}-2`) Save செய்யவும்."
+            f"ஏற்கனவே சேமிக்கப்பட்டுள்ளார். பழைய பதிவை அழிக்காமல் இது **புதிய தனிப் பதிவாக** சேமிக்கப்பட்டுள்ளது."
         )
     return (
         f"⚠️ **Duplicate Photo எச்சரிக்கை!** இதே OMR படம் "
-        f"(**ID:** {dup_info['reg_no']} | **பெயர்:** {dup_info['name']}) "
+        f"(**Mobile:** {dup_info.get('mobile', '-')} | **பெயர்:** {dup_info['name']}) "
         f"ஏற்கனவே **{dup_info['prev_time']}** அன்று ஸ்கேன் செய்யப்பட்டுள்ளது "
         f"(முந்தைய மதிப்பெண்: **{dup_info['prev_marks']}** → புதிய மதிப்பெண்: **{new_marks}**). "
         f"இரண்டு முறை சேர்க்கப்படாமல் பழைய பதிவின் மீது புதுப்பிக்கப்பட்டுள்ளது."
@@ -2400,11 +2448,11 @@ with st.sidebar:
     active_test_name = id_to_name[active_test_id]
     active_test_date = id_to_date[active_test_id]
 
-    gdrive_srv, gdrive_fid = get_gdrive_service_and_folder()
+    gdrive_srv, gdrive_fid, gdrive_init_err = get_gdrive_service_and_folder()
     if gdrive_srv is not None:
         st.success("☁️ Google Drive Auto-Backup: **Connected**")
     else:
-        st.caption("☁️ Google Drive Auto-Backup: Not Configured (Secrets-ல் இணைக்கலாம்)")
+        st.caption(f"☁️ Google Drive Auto-Backup: Not Configured ({gdrive_init_err})")
 
     with st.expander("➕ புதிய Test உருவாக்க / தேதி மாற்ற"):
         new_t_name = st.text_input("புதிய Test பெயர்", placeholder="எ.கா: Mock Test 1")
@@ -2528,7 +2576,7 @@ st.info(
 )
 
 # ==========================================================
-# Lock-Safe Tab Navigation (Never Jumps to HD Camera on Save / Next / Delete)
+# Lock-Safe Tab Navigation
 # ==========================================================
 NAV_OPTIONS = ["hd_cam", "gallery", "saved", "gen"]
 if "current_tab" not in st.session_state or st.session_state.current_tab not in NAV_OPTIONS:
@@ -2884,7 +2932,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
             prog.progress(i_f / len(need_scan_files), text=f"Scanned {i_f}/{len(need_scan_files)}: {label_name}")
         prog.empty()
         if any_dup:
-            st.toast("⚠️ ஒரே Spot ID / Duplicate Scan கண்டறியப்பட்டுள்ளது.", icon="⚠️")
+            st.toast("⚠️ ஒரே Mobile Number / Duplicate Scan கண்டறியப்பட்டுள்ளது.", icon="⚠️")
 
     current_valid_ids = []
     for label_name, raw_b in expanded_items:
@@ -2897,13 +2945,13 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
             if cached_entry.get("dup"):
                 d_inf = cached_entry["dup"]
                 batch_dup_lookup[sid] = d_inf
-                if d_inf.get("type") == "same_spot_id":
+                if d_inf.get("type") == "same_mobile":
                     batch_dup_summaries.append(
-                        f"**{d_inf['reg_no']}** — இதே Spot ID-ல் **{d_inf['name']}** ({d_inf['prev_marks']} Marks) ஏற்கனவே உள்ளார்; இது தனிப் பதிவாகச் சேமிக்கப்பட்டுள்ளது (ID-ஐ கீழே எடிட் செய்யலாம்)."
+                        f"**Mobile: {d_inf['mobile']}** — இதே எண்ணில் **{d_inf['name']}** ({d_inf['prev_marks']} Marks) ஏற்கனவே உள்ளார்; இது தனிப் பதிவாகச் சேமிக்கப்பட்டுள்ளது."
                     )
                 else:
                     batch_dup_summaries.append(
-                        f"**{d_inf['reg_no']}** ({d_inf['name']} — முன்பு: {d_inf['prev_time']}, {d_inf['prev_marks']} Marks)"
+                        f"**Mobile: {d_inf.get('mobile', '-')}** ({d_inf['name']} — முன்பு: {d_inf['prev_time']}, {d_inf['prev_marks']} Marks)"
                     )
         else:
             failed_names.append(label_name)
@@ -2931,7 +2979,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
 
     if batch_dup_summaries:
         st.warning(
-            f"⚠️ **கவனத்திற்கு ({len(batch_dup_summaries)} தாள்):**\n\n"
+            f"⚠️ **Mobile Number Doubling எச்சரிக்கை ({len(batch_dup_summaries)} தாள்):**\n\n"
             + "\n".join(f"- {line}" for line in batch_dup_summaries)
         )
 
@@ -3136,10 +3184,11 @@ elif active_nav == "saved":
             with b2:
                 if st.button("☁️ Sync Now to Google Drive", use_container_width=True):
                     st.session_state.current_tab = "saved"
-                    if sync_test_to_gdrive(active_test_id, active_test_name, active_test_date, records):
+                    ok_sync, sync_msg = sync_test_to_gdrive(active_test_id, active_test_name, active_test_date, records)
+                    if ok_sync:
                         st.success("Google Drive-ல் வெற்றிகரமாகச் சேமிக்கப்பட்டது!")
                     else:
-                        st.warning("Streamlit Secrets-ல் Google Drive Service Account இணைக்கப்பட்டுள்ளதா எனச் சரிபார்க்கவும்.")
+                        st.error(f"Google Drive Sync தோல்வி: {sync_msg}")
             with b3:
                 if st.button(f"Clear '{active_test_name}' Scans", use_container_width=True):
                     st.session_state.current_tab = "saved"
