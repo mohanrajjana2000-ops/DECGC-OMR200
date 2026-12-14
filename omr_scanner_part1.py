@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import json
 import os
+import io
 import math
 import base64
 import shutil
@@ -21,12 +22,173 @@ except ImportError:
     except ImportError:
         fitz = None
 
+try:
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
+    GDRIVE_LIBS_OK = True
+except ImportError:
+    GDRIVE_LIBS_OK = False
+
 st.set_page_config(page_title="TNPSC Barcode OMR Generator & Scanner", layout="wide")
 
 GLOBAL_LAYOUT_FILE = "omr_part1_layout.json"
 TESTS_ROOT = "saved_tests"
 os.makedirs(TESTS_ROOT, exist_ok=True)
 TESTS_INDEX_FILE = os.path.join(TESTS_ROOT, "tests_index.json")
+
+# ==========================================================
+# Google Drive Permanent Backup & Auto-Restore Helpers
+# ==========================================================
+@st.cache_resource
+def get_gdrive_service_and_folder():
+    if not GDRIVE_LIBS_OK:
+        return None, ""
+    try:
+        if "gcp_service_account" not in st.secrets or "DRIVE_FOLDER_ID" not in st.secrets:
+            return None, ""
+        folder_id = str(st.secrets["DRIVE_FOLDER_ID"]).strip()
+        if not folder_id:
+            return None, ""
+        creds_dict = dict(st.secrets["gcp_service_account"])
+        creds = service_account.Credentials.from_service_account_info(
+            creds_dict,
+            scopes=["https://www.googleapis.com/auth/drive.file"]
+        )
+        service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        return service, folder_id
+    except Exception:
+        return None, ""
+
+
+def gdrive_upsert_bytes(filename, data_bytes, mime_type="application/json"):
+    service, folder_id = get_gdrive_service_and_folder()
+    if service is None or not folder_id:
+        return False, "Secrets not configured"
+    try:
+        safe_q_name = filename.replace("'", "\\'")
+        query = f"name = '{safe_q_name}' and '{folder_id}' in parents and trashed = false"
+        res = service.files().list(q=query, fields="files(id, name)", pageSize=1).execute()
+        files = res.get("files", [])
+        media = MediaIoBaseUpload(io.BytesIO(data_bytes), mimetype=mime_type, resumable=False)
+
+        if files:
+            service.files().update(fileId=files[0]["id"], media_body=media).execute()
+        else:
+            meta = {"name": filename, "parents": [folder_id]}
+            service.files().create(body=meta, media_body=media, fields="id").execute()
+        return True, "Synced"
+    except Exception as e:
+        return False, str(e)
+
+
+def gdrive_download_bytes(filename):
+    service, folder_id = get_gdrive_service_and_folder()
+    if service is None or not folder_id:
+        return None
+    try:
+        safe_q_name = filename.replace("'", "\\'")
+        query = f"name = '{safe_q_name}' and '{folder_id}' in parents and trashed = false"
+        res = service.files().list(q=query, fields="files(id, name)", pageSize=1).execute()
+        files = res.get("files", [])
+        if not files:
+            return None
+        request = service.files().get_media(fileId=files[0]["id"])
+        fh = io.BytesIO()
+        downloader = MediaIoBaseDownload(fh, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        return fh.getvalue()
+    except Exception:
+        return None
+
+
+def sync_test_to_gdrive(test_id, test_name, exam_date, records):
+    """Test-ன் JSON மற்றும் Excel/CSV முடிவுகளை Google Drive-ல் நிரந்தரமாகச் சேமிக்கும்."""
+    service, _ = get_gdrive_service_and_folder()
+    if service is None:
+        return False
+
+    # 1. Tests Index Backup
+    if os.path.exists(TESTS_INDEX_FILE):
+        with open(TESTS_INDEX_FILE, "rb") as f:
+            gdrive_upsert_bytes("omr_tests_index.json", f.read(), "application/json")
+
+    # 2. Full History JSON Backup (Auto-Restore-க்குப் பயன்படும்)
+    hist_bytes = json.dumps(records, indent=2, ensure_ascii=False).encode("utf-8")
+    ok_json, _ = gdrive_upsert_bytes(f"backup_{test_id}_history.json", hist_bytes, "application/json")
+
+    # 3. Clean Rank List CSV (நேரடியாக Google Drive-ல் திறந்து பார்க்க)
+    if records:
+        df_exp = pd.DataFrame(records)
+        if exam_date:
+            df_exp["Exam Date"] = exam_date
+        df_exp = df_exp.sort_values(by=["Total Marks", "Correct"], ascending=[False, False]).reset_index(drop=True)
+        df_exp.insert(0, "Rank", df_exp.index + 1)
+        cols = [
+            "Rank", "Reg No", "Candidate Name",
+            *(["Exam Date"] if exam_date else []),
+            "Mobile No", "Date of Birth", "Community", "PSTM",
+            "Total Questions", "Correct", "Wrong", "Double Shaded", "Total Incorrect",
+            "Option E", "Unanswered", "Total Marks", "Scanned Time"
+        ]
+        avail_cols = [c for c in cols if c in df_exp.columns]
+        safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in test_name)
+        csv_bytes = df_exp[avail_cols].to_csv(index=False).encode("utf-8-sig")
+        gdrive_upsert_bytes(f"{safe_name}_Results.csv", csv_bytes, "text/csv")
+
+    return ok_json
+
+
+def restore_from_gdrive_if_needed():
+    """Streamlit Cloud Restart ஆகி Local கோப்புகள் காலியானால் Google Drive-லிருந்து தானாக மீட்டெடுக்கும்."""
+    if st.session_state.get("gdrive_restore_checked"):
+        return
+    st.session_state["gdrive_restore_checked"] = True
+
+    service, _ = get_gdrive_service_and_folder()
+    if service is None:
+        return
+
+    local_has_data = False
+    if os.path.exists(TESTS_INDEX_FILE):
+        try:
+            with open(TESTS_INDEX_FILE, "r", encoding="utf-8") as f:
+                t_list = json.load(f)
+            for t in t_list:
+                h_path = os.path.join(TESTS_ROOT, t["id"], "history.json")
+                if os.path.exists(h_path):
+                    with open(h_path, "r", encoding="utf-8") as hf:
+                        if json.load(hf):
+                            local_has_data = True
+                            break
+        except Exception:
+            pass
+
+    if local_has_data:
+        return
+
+    idx_bytes = gdrive_download_bytes("omr_tests_index.json")
+    if not idx_bytes:
+        return
+
+    try:
+        restored_tests = json.loads(idx_bytes.decode("utf-8"))
+        if restored_tests:
+            with open(TESTS_INDEX_FILE, "w", encoding="utf-8") as f:
+                json.dump(restored_tests, f, indent=2, ensure_ascii=False)
+            for t in restored_tests:
+                tid = t["id"]
+                t_dir = os.path.join(TESTS_ROOT, tid)
+                os.makedirs(t_dir, exist_ok=True)
+                h_bytes = gdrive_download_bytes(f"backup_{tid}_history.json")
+                if h_bytes:
+                    with open(os.path.join(t_dir, "history.json"), "wb") as hf:
+                        hf.write(h_bytes)
+    except Exception:
+        pass
+
 
 # ==========================================================
 # A4 Portrait Geometry Constants (Up to 200 Questions)
@@ -726,6 +888,9 @@ def get_active_layout(test_dir):
 # ==========================================================
 # Multi-Test & Candidate Directory Helper Functions
 # ==========================================================
+restore_from_gdrive_if_needed()
+
+
 def load_tests_index():
     if os.path.exists(TESTS_INDEX_FILE):
         try:
@@ -744,6 +909,10 @@ def load_tests_index():
 def save_tests_index(tests):
     with open(TESTS_INDEX_FILE, "w", encoding="utf-8") as f:
         json.dump(tests, f, indent=2, ensure_ascii=False)
+    try:
+        gdrive_upsert_bytes("omr_tests_index.json", json.dumps(tests, indent=2, ensure_ascii=False).encode("utf-8"), "application/json")
+    except Exception:
+        pass
 
 
 def create_new_test(test_name, exam_date=""):
@@ -869,16 +1038,21 @@ def load_history(history_file):
     return []
 
 
-def save_history(history_file, records):
+def save_history(history_file, records, test_id="", test_name="", exam_date=""):
     with open(history_file, "w", encoding="utf-8") as f:
         json.dump(records, f, indent=2, ensure_ascii=False)
+    if test_id:
+        try:
+            sync_test_to_gdrive(test_id, test_name or test_id, exam_date, records)
+        except Exception:
+            pass
 
 
 def upsert_scan_record(
     test_dir, history_file, scan_id, reg_no, cand_name,
-    summary, annotated_img, name_strip_img, settings_sig
+    summary, annotated_img, name_strip_img, settings_sig,
+    test_id="", test_name="", exam_date=""
 ):
-    """ஒரே Spot ID-ல் இருவர் எழுதியிருந்தாலும் பழைய பதிவை அழிக்காமல் தனித்தனியாகச் சேமிக்கும்."""
     records = load_history(history_file)
 
     effective_id = scan_id
@@ -886,14 +1060,12 @@ def upsert_scan_record(
     prev_rec_snapshot = None
     same_spot_existing = None
 
-    # 1. அதே image hash (அதே போட்டோ) ஏற்கனவே இருந்தால் மட்டும் அதன் மீது புதுப்பிக்கும்
     for idx, rec in enumerate(records):
         if rec["id"] == scan_id:
             matched_idx = idx
             prev_rec_snapshot = dict(rec)
             break
 
-    # 2. வேறு போட்டோ, ஆனால் அதே Spot ID / Reg No ஏற்கனவே இருந்தால் Replace செய்யாமல் எச்சரிக்கை மட்டும் தரும்
     if matched_idx is None and reg_no:
         for rec in records:
             if rec.get("Reg No", "").strip().upper() == reg_no.upper():
@@ -980,25 +1152,32 @@ def upsert_scan_record(
                 "prev_marks": same_spot_existing.get("Total Marks", 0),
             }
 
-    save_history(history_file, records)
+    save_history(history_file, records, test_id=test_id, test_name=test_name, exam_date=exam_date)
     return new_record, dup_info
 
 
-def update_candidate_info(history_file, scan_id, new_reg, new_name, new_mobile, new_dob, new_comm, new_pstm):
+def update_candidate_info(
+    history_file, scan_id, new_reg, new_name, new_mobile, new_dob, new_comm, new_pstm,
+    test_id="", test_name="", exam_date=""
+):
     records = load_history(history_file)
+    found = False
     for rec in records:
-        if rec["id"] == scan_id:
-            rec["Reg No"] = new_reg.strip()
-            rec["Candidate Name"] = new_name.strip()
-            rec["Mobile No"] = new_mobile.strip()
-            rec["Date of Birth"] = new_dob.strip()
-            rec["Community"] = new_comm.strip()
-            rec["PSTM"] = new_pstm.strip()
+        if str(rec.get("id")) == str(scan_id):
+            rec["Reg No"] = str(new_reg or "").strip()
+            rec["Candidate Name"] = str(new_name or "").strip()
+            rec["Mobile No"] = str(new_mobile or "").strip()
+            rec["Date of Birth"] = str(new_dob or "").strip()
+            rec["Community"] = str(new_comm or "").strip()
+            rec["PSTM"] = str(new_pstm or "").strip()
+            found = True
             break
-    save_history(history_file, records)
+    if found:
+        save_history(history_file, records, test_id=test_id, test_name=test_name, exam_date=exam_date)
+    return found
 
 
-def delete_scan_record(test_dir, history_file, scan_id):
+def delete_scan_record(test_dir, history_file, scan_id, test_id="", test_name="", exam_date=""):
     records = load_history(history_file)
     remaining = []
     for rec in records:
@@ -1009,23 +1188,22 @@ def delete_scan_record(test_dir, history_file, scan_id):
                     os.remove(fpath)
         else:
             remaining.append(rec)
-    save_history(history_file, remaining)
+    save_history(history_file, remaining, test_id=test_id, test_name=test_name, exam_date=exam_date)
 
 
-def clear_test_history(test_dir, history_file):
+def clear_test_history(test_dir, history_file, test_id="", test_name="", exam_date=""):
     for rec in load_history(history_file):
         for key in ("img_file", "strip_file", "audit_file"):
             fpath = os.path.join(test_dir, rec.get(key, ""))
             if os.path.exists(fpath):
                 os.remove(fpath)
-    save_history(history_file, [])
+    save_history(history_file, [], test_id=test_id, test_name=test_name, exam_date=exam_date)
 
 
 # ==========================================================
 # Silent Uploader Capture Attribute Controller (No Extra Buttons)
 # ==========================================================
 def sync_uploader_capture_attribute(enable_camera):
-    """கூடுதல் பட்டன் இல்லாமல், மேலே உள்ள Uploader-ல் மட்டும் கேமரா/கேலரி-PDF அமைப்பை இயக்கும்."""
     flag_js = "true" if enable_camera else "false"
     script_html = f"""
     <!DOCTYPE html>
@@ -1589,36 +1767,44 @@ def generate_pc_autosender_script(records, test_name, exam_date, total_q, marks_
 
     data_literal = json.dumps(payload_list, ensure_ascii=False, indent=2)
     return f'''import time
-import webbrowser
 from urllib.parse import quote
 
 try:
     import pyautogui
+    import pyperclip
 except ImportError:
-    print("முதலில் 'python -m pip install pyautogui' Run செய்யவும்.")
+    print("முதலில் 'python -m pip install pyautogui pyperclip' Run செய்யவும்.")
     raise SystemExit(1)
 
 CANDIDATES = {data_literal}
-WAIT_LOAD_SEC = 10   # WhatsApp Web சாட் திறக்கக் காத்திருக்கும் வினாடிகள்
-GAP_SEC = 3          # மெசேஜ் சென்ற பிறகு அடுத்தவருக்குச் செல்லும் இடைவெளி
+WAIT_LOAD_SEC = 11   # WhatsApp Web சாட் திறக்கக் காத்திருக்கும் வினாடிகள்
+GAP_SEC = 2          # மெசேஜ் சென்ற பிறகு அடுத்தவருக்குச் செல்லும் இடைவெளி
 
-print("முதலில் WhatsApp Web திறக்கப்படுகிறது (உள்நுழைந்திருப்பதை உறுதிப்படுத்தவும்)...")
-webbrowser.open("https://web.whatsapp.com")
-time.sleep(14)
-
+pyautogui.FAILSAFE = True
 sw, sh = pyautogui.size()
+
+print("5 வினாடிகளில் தொடங்கும்... Chrome-ல் திறந்திருக்கும் ஒரே WhatsApp Web Tab-ஐ திரையில் காட்டவும்.")
+time.sleep(5)
+
+pyautogui.click(sw // 2, sh // 2)
+time.sleep(0.5)
 
 for idx, item in enumerate(CANDIDATES, start=1):
     url = f"https://web.whatsapp.com/send?phone={{item['phone']}}&text={{quote(item['msg'])}}"
-    print(f"[{{idx}}/{{len(CANDIDATES)}}] அனுப்பப்படுகிறது: {{item['name']}} ({{item['phone']}})")
-    webbrowser.open(url)
+    print(f"[{{idx}}/{{len(CANDIDATES)}}] ஒரே Tab-ல் அனுப்பப்படுகிறது: {{item['name']}} ({{item['phone']}})")
+    pyperclip.copy(url)
+    pyautogui.hotkey("ctrl", "l")
+    time.sleep(0.25)
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(0.25)
+    pyautogui.press("enter")
     time.sleep(WAIT_LOAD_SEC)
-    pyautogui.click(sw // 2, sh // 2)
-    time.sleep(0.6)
+    pyautogui.click(int(sw * 0.65), int(sh * 0.85))
+    time.sleep(0.5)
     pyautogui.press("enter")
     time.sleep(GAP_SEC)
 
-print("முடிந்தது! அனைத்து மாணவர்களுக்கும் மதிப்பெண் விவரம் அனுப்பப்பட்டது.")
+print("முடிந்தது! புதிய Tab எதுவும் திறக்காமல் அனைத்து மாணவர்களுக்கும் அனுப்பப்பட்டது.")
 '''
 
 
@@ -2188,7 +2374,7 @@ def format_duplicate_alert_text(dup_info, new_marks):
 
 
 # ==========================================================
-# Sidebar: Test Manager + Answer Key + Question Count Settings
+# Sidebar: Test Manager + Google Drive Status + Answer Key
 # ==========================================================
 st.title("TNPSC Part-I — Barcode OMR Generator & Scanner")
 
@@ -2213,6 +2399,12 @@ with st.sidebar:
     )
     active_test_name = id_to_name[active_test_id]
     active_test_date = id_to_date[active_test_id]
+
+    gdrive_srv, gdrive_fid = get_gdrive_service_and_folder()
+    if gdrive_srv is not None:
+        st.success("☁️ Google Drive Auto-Backup: **Connected**")
+    else:
+        st.caption("☁️ Google Drive Auto-Backup: Not Configured (Secrets-ல் இணைக்கலாம்)")
 
     with st.expander("➕ புதிய Test உருவாக்க / தேதி மாற்ற"):
         new_t_name = st.text_input("புதிய Test பெயர்", placeholder="எ.கா: Mock Test 1")
@@ -2336,11 +2528,11 @@ st.info(
 )
 
 # ==========================================================
-# Persistent 4-Tab Navigation: HD Camera | Gallery / PDF Upload | Saved Scans | Generate Custom OMR
+# Lock-Safe Tab Navigation (Never Jumps to HD Camera on Save / Next / Delete)
 # ==========================================================
 NAV_OPTIONS = ["hd_cam", "gallery", "saved", "gen"]
-if "active_nav_tab" not in st.session_state or st.session_state.active_nav_tab not in NAV_OPTIONS:
-    st.session_state.active_nav_tab = "hd_cam"
+if "current_tab" not in st.session_state or st.session_state.current_tab not in NAV_OPTIONS:
+    st.session_state.current_tab = "hd_cam"
 
 
 def _format_nav_label(tab_key):
@@ -2353,14 +2545,19 @@ def _format_nav_label(tab_key):
     return "🖨️ Generate Custom OMR"
 
 
-active_nav = st.radio(
+picked_tab = st.radio(
     "Navigation",
     options=NAV_OPTIONS,
+    index=NAV_OPTIONS.index(st.session_state.current_tab),
     format_func=_format_nav_label,
     horizontal=True,
     label_visibility="collapsed",
-    key="active_nav_tab"
+    key="nav_radio_widget"
 )
+if picked_tab != st.session_state.current_tab:
+    st.session_state.current_tab = picked_tab
+
+active_nav = st.session_state.current_tab
 st.divider()
 
 
@@ -2377,19 +2574,18 @@ def process_image_bytes(raw_bytes):
 
     reg_no = bc_data.get("reg_no", "").strip()
     cand_name = bc_data.get("name", "").strip()
-    # ஒவ்வொரு ஸ்கேன் படத்திற்கும் தனித்துவமான ID (ஒரே Spot ID-ல் இருவர் எழுதினாலும் Replace ஆகாது)
     img_hash = hashlib.md5(raw_bytes).hexdigest()[:12]
     scan_id = f"{reg_no}_{img_hash}" if reg_no else img_hash
 
     rec, dup_info = upsert_scan_record(
         TEST_DIR, HISTORY_FILE, scan_id, reg_no, cand_name,
-        summary, annotated_img, name_strip_img, settings_sig
+        summary, annotated_img, name_strip_img, settings_sig,
+        test_id=active_test_id, test_name=active_test_name, exam_date=active_test_date
     )
     return rec, dup_info
 
 
 def expand_uploaded_files_to_images(uploaded_files):
-    """JPG, PNG படங்களையும், Multi-Page PDF பக்கங்களையும் 200 DPI PNG படங்களாக விரித்துத் தரும்."""
     if "pdf_pages_cache" not in st.session_state:
         st.session_state.pdf_pages_cache = {}
 
@@ -2434,7 +2630,7 @@ def expand_uploaded_files_to_images(uploaded_files):
     return expanded_items, pdf_errors
 
 
-def render_inline_details_editor(rec, key_prefix):
+def render_inline_details_editor(rec, key_prefix, current_tab_lock):
     col_img, col_form = st.columns([1.2, 2.8])
     with col_img:
         strip_path = os.path.join(TEST_DIR, rec.get("strip_file", ""))
@@ -2453,7 +2649,7 @@ def render_inline_details_editor(rec, key_prefix):
             in_reg = st.text_input(
                 "Reg / Spot ID",
                 value=reg_val,
-                key=f"{key_prefix}_reg_{active_test_id}_{rec['id']}_{reg_val}"
+                key=f"{key_prefix}_reg_{active_test_id}_{rec['id']}"
             )
         with r2:
             in_name = st.text_input(
@@ -2500,13 +2696,17 @@ def render_inline_details_editor(rec, key_prefix):
             key=f"{key_prefix}_save_{active_test_id}_{rec['id']}",
             use_container_width=True
         ):
-            update_candidate_info(HISTORY_FILE, rec["id"], in_reg, in_name, in_mobile, in_dob, in_comm, in_pstm)
-            st.toast("விவரங்கள் சேமிக்கப்பட்டன!")
+            st.session_state.current_tab = current_tab_lock
+            update_candidate_info(
+                HISTORY_FILE, rec["id"], in_reg, in_name, in_mobile, in_dob, in_comm, in_pstm,
+                test_id=active_test_id, test_name=active_test_name, exam_date=active_test_date
+            )
+            st.toast(f"'{in_name.strip() or in_reg.strip()}' விவரங்கள் சேமிக்கப்பட்டன!")
             st.rerun()
 
 
 def render_swipeable_result_carousel(
-    records_list, state_key_prefix, ranked_sorted=None, extra_note="", allow_delete=False, dup_lookup=None
+    records_list, state_key_prefix, current_tab_lock, ranked_sorted=None, extra_note="", allow_delete=False, dup_lookup=None
 ):
     total = len(records_list)
     if total == 0:
@@ -2528,10 +2728,11 @@ def render_swipeable_result_carousel(
     with nav_prev:
         if st.button(
             "⬅️ Previous",
-            key=f"{state_key_prefix}_prev_btn_{active_test_id}",
+            key=f"{state_key_prefix}_prev_btn_{active_test_id}_{cur_idx}",
             disabled=(cur_idx <= 0),
             use_container_width=True
         ):
+            st.session_state.current_tab = current_tab_lock
             st.session_state[idx_state_key] = cur_idx - 1
             st.rerun()
 
@@ -2546,6 +2747,7 @@ def render_swipeable_result_carousel(
             key=f"{state_key_prefix}_jump_{active_test_id}_{cur_idx}"
         )
         if selected_idx != cur_idx:
+            st.session_state.current_tab = current_tab_lock
             st.session_state[idx_state_key] = selected_idx
             st.rerun()
 
@@ -2553,10 +2755,11 @@ def render_swipeable_result_carousel(
         if st.button(
             "Next ➡️",
             type="primary",
-            key=f"{state_key_prefix}_next_btn_{active_test_id}",
+            key=f"{state_key_prefix}_next_btn_{active_test_id}_{cur_idx}",
             disabled=(cur_idx >= total - 1),
             use_container_width=True
         ):
+            st.session_state.current_tab = current_tab_lock
             st.session_state[idx_state_key] = cur_idx + 1
             st.rerun()
 
@@ -2578,7 +2781,7 @@ def render_swipeable_result_carousel(
         m5.metric("Unanswered", rec["Unanswered"])
         m6.metric("Marks", rec["Total Marks"])
 
-        render_inline_details_editor(rec, f"{state_key_prefix}_card")
+        render_inline_details_editor(rec, f"{state_key_prefix}_card", current_tab_lock)
 
         if ranked_sorted is not None:
             cand_rank = next((i + 1 for i, r in enumerate(ranked_sorted) if r["id"] == rec["id"]), None)
@@ -2628,13 +2831,16 @@ def render_swipeable_result_carousel(
                     key=f"{state_key_prefix}_del_{active_test_id}_{rec['id']}",
                     use_container_width=True
                 ):
-                    delete_scan_record(TEST_DIR, HISTORY_FILE, rec["id"])
+                    st.session_state.current_tab = current_tab_lock
+                    delete_scan_record(
+                        TEST_DIR, HISTORY_FILE, rec["id"],
+                        test_id=active_test_id, test_name=active_test_name, exam_date=active_test_date
+                    )
                     st.toast("பதிவு நீக்கப்பட்டது!")
                     st.rerun()
 
 
-def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key, carousel_prefix):
-    """HD Camera மற்றும் Gallery / Multi-Page PDF Upload ஆகிய இரண்டிற்கும் பொதுவான Batch Scanner இயந்திரம்."""
+def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key, carousel_prefix, current_tab_lock):
     if "upload_scan_cache" not in st.session_state:
         st.session_state.upload_scan_cache = {}
 
@@ -2739,6 +2945,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
             render_swipeable_result_carousel(
                 batch_records,
                 state_key_prefix=carousel_prefix,
+                current_tab_lock=current_tab_lock,
                 ranked_sorted=ranked_all,
                 allow_delete=False,
                 dup_lookup=batch_dup_lookup
@@ -2748,7 +2955,7 @@ def run_batch_scanner_pipeline(uploaded_files, cache_key_prefix, order_state_key
 
 
 # ==========================================================
-# View 1: HD Camera Tab (Uploader Only — Direct Rear Camera)
+# View 1: HD Camera Tab
 # ==========================================================
 if active_nav == "hd_cam":
     if not answer_key:
@@ -2770,11 +2977,13 @@ if active_nav == "hd_cam":
             uploaded_files=hd_cam_files,
             cache_key_prefix="hdcam",
             order_state_key=f"hdcam_batch_order_{active_test_id}",
-            carousel_prefix="hdcam_carousel"
+            carousel_prefix="hdcam_carousel",
+            current_tab_lock="hd_cam"
         )
 
         if has_hd_results:
             if st.button("🧹 Clear HD Camera Session (Keep All Saved Scans)", use_container_width=True):
+                st.session_state.current_tab = "hd_cam"
                 st.session_state.hd_cam_reset_counter += 1
                 st.session_state[f"hdcam_batch_order_{active_test_id}"] = []
                 st.session_state[f"hdcam_carousel_idx_{active_test_id}"] = 0
@@ -2803,18 +3012,20 @@ elif active_nav == "gallery":
             uploaded_files=gallery_files,
             cache_key_prefix="gallery",
             order_state_key=f"gallery_batch_order_{active_test_id}",
-            carousel_prefix="gallery_carousel"
+            carousel_prefix="gallery_carousel",
+            current_tab_lock="gallery"
         )
 
         if has_gal_results:
             if st.button("🧹 Clear Gallery / PDF Batch View (Keep All Saved Scans)", use_container_width=True):
+                st.session_state.current_tab = "gallery"
                 st.session_state.gallery_reset_counter += 1
                 st.session_state[f"gallery_batch_order_{active_test_id}"] = []
                 st.session_state[f"gallery_carousel_idx_{active_test_id}"] = 0
                 st.rerun()
 
 # ==========================================================
-# View 3: Saved Scans, Bulk WhatsApp & Swipeable Individual Viewer
+# View 3: Saved Scans, Google Drive Sync, Bulk WhatsApp & Individual Viewer
 # ==========================================================
 elif active_nav == "saved":
     records = load_history(HISTORY_FILE)
@@ -2910,9 +3121,9 @@ elif active_nav == "saved":
             )
 
         summary_df = export_df[summary_cols]
-        with st.expander("📊 Full Rank List Table & CSV Download", expanded=False):
+        with st.expander("📊 Full Rank List Table, Google Drive Backup & CSV Download", expanded=False):
             st.dataframe(summary_df, use_container_width=True)
-            b1, b2 = st.columns(2)
+            b1, b2, b3 = st.columns(3)
             with b1:
                 st.download_button(
                     f"Download '{active_test_name}' Results (CSV)",
@@ -2923,8 +3134,19 @@ elif active_nav == "saved":
                     use_container_width=True
                 )
             with b2:
+                if st.button("☁️ Sync Now to Google Drive", use_container_width=True):
+                    st.session_state.current_tab = "saved"
+                    if sync_test_to_gdrive(active_test_id, active_test_name, active_test_date, records):
+                        st.success("Google Drive-ல் வெற்றிகரமாகச் சேமிக்கப்பட்டது!")
+                    else:
+                        st.warning("Streamlit Secrets-ல் Google Drive Service Account இணைக்கப்பட்டுள்ளதா எனச் சரிபார்க்கவும்.")
+            with b3:
                 if st.button(f"Clear '{active_test_name}' Scans", use_container_width=True):
-                    clear_test_history(TEST_DIR, HISTORY_FILE)
+                    st.session_state.current_tab = "saved"
+                    clear_test_history(
+                        TEST_DIR, HISTORY_FILE,
+                        test_id=active_test_id, test_name=active_test_name, exam_date=active_test_date
+                    )
                     st.rerun()
 
         st.divider()
@@ -2938,6 +3160,7 @@ elif active_nav == "saved":
         render_swipeable_result_carousel(
             shown_records,
             state_key_prefix="saved_carousel",
+            current_tab_lock="saved",
             ranked_sorted=ranked_sorted,
             extra_note=wa_extra_note,
             allow_delete=True
@@ -3055,6 +3278,7 @@ elif active_nav == "gen":
         use_container_width=True,
         key=f"btn_generate_omr_{active_test_id}"
     ):
+        st.session_state.current_tab = "gen"
         if gen_cand_upload is not None:
             with open(SAVED_CAND_CSV, "wb") as cf:
                 cf.write(gen_cand_upload.getvalue())
