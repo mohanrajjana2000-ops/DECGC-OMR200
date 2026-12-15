@@ -122,6 +122,102 @@ def sync_test_to_gdrive(test_id, test_name, exam_date, records):
 
 
 # ==========================================================
+# Handwritten Name Reader (Gemini Vision OCR + Mobile Lookup)
+# ==========================================================
+def get_gemini_api_key():
+    try:
+        return str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    except Exception:
+        return ""
+
+
+def _crop_handwriting_area(name_strip_img):
+    """Spot ID / தலைப்பு வரிகளைத் தவிர்த்து, கையால் எழுதப்படும் பெயர் பகுதியை மட்டும் வெட்டும்."""
+    if name_strip_img is None or name_strip_img.size == 0:
+        return None
+    h, w = name_strip_img.shape[:2]
+    # மேல் 32% பகுதியில் 'Spot ID' மற்றும் 'Name (in CAPITAL letters):' இருக்கும்; கீழ் 68% பகுதியில் கையெழுத்து இருக்கும்
+    y_start = int(h * 0.30)
+    cropped = name_strip_img[y_start:h, 0:w]
+    return cropped if cropped.size > 0 else name_strip_img
+
+
+def recognize_handwritten_name_with_gemini(name_strip_img, timeout=18):
+    api_key = get_gemini_api_key()
+    if not api_key:
+        return ""
+
+    target_img = _crop_handwriting_area(name_strip_img)
+    if target_img is None or target_img.size == 0:
+        return ""
+
+    ok_enc, enc_buf = cv2.imencode(".jpg", target_img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    if not ok_enc:
+        return ""
+
+    b64_img = base64.b64encode(enc_buf.tobytes()).decode("utf-8")
+    prompt_text = (
+        "Read the handwritten candidate name in this OMR box image. "
+        "Return ONLY the candidate's name in UPPERCASE (or exact script if written in Tamil), "
+        "with no extra words, labels, punctuation, or explanation. "
+        "If no name is written or it is completely blank, return an empty string."
+    )
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt_text},
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": b64_img
+                        }
+                    }
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 40
+        }
+    }
+
+    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    raw_bytes = json.dumps(payload).encode("utf-8")
+
+    for model_name in models_to_try:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={quote(api_key)}"
+        )
+        try:
+            req = urllib.request.Request(
+                url,
+                data=raw_bytes,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+            candidates = data.get("candidates") or []
+            if candidates:
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                txt = "".join(str(p.get("text", "")) for p in parts).strip()
+                txt = txt.strip('"').strip("'").strip()
+                if txt and txt.upper() not in ("NONE", "N/A", "BLANK", "EMPTY", "NULL"):
+                    # ஆங்கில எழுத்துகளாக இருந்தால் UPPERCASE-ஆக மாற்றுகிறோம்
+                    if txt.isascii():
+                        txt = txt.upper()
+                    return txt[:60]
+        except Exception:
+            continue
+
+    return ""
+
+
+# ==========================================================
 # A4 Portrait Geometry Constants (Up to 200 Questions)
 # ==========================================================
 PAGE_W, PAGE_H = 210.0, 297.0
@@ -954,6 +1050,18 @@ def build_candidates_lookup(active_layout, cand_csv_path):
             "pstm": item["pstm"],
         }
     return lookup
+
+
+def lookup_name_by_mobile(mobile_str, candidates_lookup):
+    m10 = clean_10_digit_mobile(mobile_str)
+    if not m10 or not candidates_lookup:
+        return ""
+    for _, info in candidates_lookup.items():
+        if clean_10_digit_mobile(info.get("mobile", "")) == m10:
+            n = str(info.get("name", "")).strip()
+            if n:
+                return n.upper()
+    return ""
 
 
 def load_history(history_file):
@@ -2192,6 +2300,18 @@ def evaluate_omr(image, answer_key, active_layout, candidates_lookup, eval_q, pr
     final_comm = bc_data.get("community") or comm_shaded
     final_pstm = bc_data.get("pstm") or pstm_shaded
 
+    # Step 1: Mobile number மூலம் CSV-ல் பெயர் தேடுதல்
+    resolved_name = bc_data.get("name", "").strip()
+    if not resolved_name and final_mobile:
+        resolved_name = lookup_name_by_mobile(final_mobile, candidates_lookup)
+
+    # Step 2: பெயர் இல்லையென்றால் Gemini Vision OCR மூலம் கையெழுத்துப் பெயரை வாசித்தல்
+    if not resolved_name and name_strip_img is not None and name_strip_img.size > 0:
+        resolved_name = recognize_handwritten_name_with_gemini(name_strip_img)
+
+    bc_data = dict(bc_data)
+    bc_data["name"] = resolved_name
+
     q_hw = (active_layout.get("bubble_w_mm", 3.60) / 2.0) * PX_PER_MM
     q_hh = (active_layout.get("bubble_h_mm", 2.15) / 2.0) * PX_PER_MM
     eval_hw = max(5, int(round(q_hw * inner_factor)))
@@ -2338,6 +2458,11 @@ with st.sidebar:
         st.success("☁️ Google Drive Auto-Backup: **Connected**")
     else:
         st.caption(f"☁️ Google Drive Auto-Backup: Not Configured ({wh_err})")
+
+    if get_gemini_api_key():
+        st.caption("✍️ AI Handwriting Name Reader: **Active**")
+    else:
+        st.caption("✍️ AI Handwriting Name Reader: Add GEMINI_API_KEY in Secrets")
 
     with st.expander("➕ புதிய Test உருவாக்க / தேதி மாற்ற"):
         new_t_name = st.text_input("புதிய Test பெயர்", placeholder="எ.கா: Mock Test 1")
