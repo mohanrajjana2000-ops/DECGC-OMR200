@@ -245,7 +245,7 @@ COMM_OPTIONS = ["OC", "BC", "BCM", "MBC", "SC", "SCA", "ST"]
 COMM_W = 5.40
 COMM_H = 2.45
 
-GENDER_OPTIONS = ["Male", "Female", "Others"]
+GENDER_OPTIONS = [("Male", "M"), ("Female", "F"), ("Others", "O")]
 GENDER_W = 3.80
 GENDER_H = 2.35
 
@@ -257,7 +257,7 @@ NAME_BOX = {"x": 18.0, "y": TOP_Y, "w": 58.0, "h": TOP_H}
 MOB_BOX = {"x": 78.0, "y": TOP_Y, "w": 58.0, "h": TOP_H}
 DOB_BOX = {"x": 138.0, "y": TOP_Y, "w": 54.0, "h": TOP_H}
 
-# வலதுபுற நிரல்: 1. COMMUNITY -> 2. GENDER -> 3. ID BARCODE (கீழே இறக்கப்பட்டது)
+# வலதுபுற நிரல்: 1. COMMUNITY -> 2. GENDER -> 3. ID BARCODE
 COMM_BOX_X, COMM_BOX_Y, COMM_BOX_W, COMM_BOX_H = 171.0, 68.5, 21.0, 72.0
 GENDER_BOX_X, GENDER_BOX_Y, GENDER_BOX_W, GENDER_BOX_H = 171.0, 143.0, 21.0, 28.0
 BARCODE_BOX_X, BARCODE_BOX_Y, BARCODE_BOX_W, BARCODE_BOX_H = 171.0, 174.0, 21.0, 50.0
@@ -790,16 +790,16 @@ def build_omr_base_layout_and_svg(
             round(c_cy - MARKERS["TL"][1], 3),
         ]
 
-    # 2. GENDER Box (முதலில் Bubble, அதற்குப் பக்கத்தில் Male / Female / Others)
+    # 2. GENDER Box (Bubble நடுவில் M / F / O மற்றும் வலதுபுறம் Male / Female / Others)
     _svg_rect(base_svg, GENDER_BOX_X, GENDER_BOX_Y, GENDER_BOX_W, GENDER_BOX_H, stroke=accent_color, sw=0.4)
     _svg_line(base_svg, GENDER_BOX_X, GENDER_BOX_Y + 5.2, GENDER_BOX_X + GENDER_BOX_W, GENDER_BOX_Y + 5.2, stroke=accent_color, sw=0.35)
     _svg_text(base_svg, GENDER_BOX_X + GENDER_BOX_W / 2, GENDER_BOX_Y + 3.6, "GENDER", size=2.05, color=accent_color, anchor="middle", bold=True)
 
     g_bx = GENDER_BOX_X + 4.0
     g_tx = GENDER_BOX_X + 7.2
-    for idx, g_lbl in enumerate(GENDER_OPTIONS):
+    for idx, (g_lbl, g_code) in enumerate(GENDER_OPTIONS):
         g_cy = GENDER_BOX_Y + 9.2 + idx * 7.2
-        _svg_capsule(base_svg, g_bx, g_cy, "", w=GENDER_W, h=GENDER_H, stroke=accent_color)
+        _svg_capsule(base_svg, g_bx, g_cy, g_code, w=GENDER_W, h=GENDER_H, stroke=accent_color, font_scale=1.25)
         _svg_text(base_svg, g_tx, g_cy + 0.78, g_lbl, size=2.15, color=accent_color, anchor="start", bold=True)
         layout_data["gender"][g_lbl] = [
             round(g_bx - MARKERS["TL"][0], 3),
@@ -861,7 +861,7 @@ def _render_omr_html_document(cand_list, base_svg_str, doc_title, accent_color="
             _svg_text(page_svg, cx, write_box_y + 3.6, ch, size=2.45, color=BLACK, anchor="middle", bold=True)
             dob_x_cursor += dob_col_w
 
-        # 3. ID BARCODE (கீழே இறக்கப்பட்ட இடத்தில்)
+        # 3. ID BARCODE
         _render_vertical_barcode_svg(
             page_svg,
             cand["reg_no"],
