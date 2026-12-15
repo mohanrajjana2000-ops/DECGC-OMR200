@@ -10,6 +10,7 @@ import math
 import base64
 import shutil
 import hashlib
+import urllib.request
 from datetime import datetime
 from itertools import combinations
 from urllib.parse import quote
@@ -22,14 +23,6 @@ except ImportError:
     except ImportError:
         fitz = None
 
-try:
-    from google.oauth2 import service_account
-    from googleapiclient.discovery import build
-    from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
-    GDRIVE_LIBS_OK = True
-except ImportError:
-    GDRIVE_LIBS_OK = False
-
 st.set_page_config(page_title="TNPSC Barcode OMR Generator & Scanner", layout="wide")
 
 GLOBAL_LAYOUT_FILE = "omr_part1_layout.json"
@@ -38,129 +31,69 @@ os.makedirs(TESTS_ROOT, exist_ok=True)
 TESTS_INDEX_FILE = os.path.join(TESTS_ROOT, "tests_index.json")
 
 # ==========================================================
-# Google Drive Permanent Backup & Auto-Restore Helpers
+# Google Drive Permanent Backup via Apps Script Webhook
 # ==========================================================
-@st.cache_resource
-def get_gdrive_service_and_folder():
-    if not GDRIVE_LIBS_OK:
-        return None, "", "google-api-python-client / google-auth install ஆகவில்லை."
+def get_gdrive_webhook_config():
     try:
-        if "gcp_service_account" not in st.secrets:
-            return None, "", "Secrets-ல் [gcp_service_account] காணப்படவில்லை."
-        if "DRIVE_FOLDER_ID" not in st.secrets:
-            return None, "", "Secrets-ல் DRIVE_FOLDER_ID காணப்படவில்லை."
-
-        folder_id = str(st.secrets["DRIVE_FOLDER_ID"]).strip()
+        webhook_url = str(st.secrets.get("GDRIVE_WEBHOOK_URL", "")).strip()
+        folder_id = str(st.secrets.get("DRIVE_FOLDER_ID", "")).strip()
+        if not webhook_url:
+            return "", "", "Secrets-ல் GDRIVE_WEBHOOK_URL காணப்படவில்லை."
         if not folder_id:
-            return None, "", "DRIVE_FOLDER_ID காலியாக உள்ளது."
-
-        creds_dict = dict(st.secrets["gcp_service_account"])
-        if "private_key" in creds_dict and isinstance(creds_dict["private_key"], str):
-            creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
-
-        creds = service_account.Credentials.from_service_account_info(
-            creds_dict,
-            scopes=["https://www.googleapis.com/auth/drive.file"]
-        )
-        service = build("drive", "v3", credentials=creds, cache_discovery=False)
-        return service, folder_id, ""
+            return "", "", "Secrets-ல் DRIVE_FOLDER_ID காணப்படவில்லை."
+        return webhook_url, folder_id, ""
     except Exception as e:
-        return None, "", f"{type(e).__name__}: {e}"
+        return "", "", f"{type(e).__name__}: {e}"
 
 
-def gdrive_upsert_bytes(filename, data_bytes, mime_type="application/json"):
-    service, folder_id, init_err = get_gdrive_service_and_folder()
-    if service is None or not folder_id:
-        return False, init_err or "Secrets not configured"
+def post_payload_to_gdrive_webhook(payload_dict, timeout=25):
+    webhook_url, folder_id, cfg_err = get_gdrive_webhook_config()
+    if not webhook_url or not folder_id:
+        return False, cfg_err or "Webhook not configured"
+
+    body = dict(payload_dict)
+    body["folder_id"] = folder_id
+    raw_json = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
     try:
-        safe_q_name = filename.replace("'", "\\'")
-        query = (
-            f"name = '{safe_q_name}' and '{folder_id}' in parents "
-            f"and trashed = false"
+        req = urllib.request.Request(
+            webhook_url,
+            data=raw_json,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST"
         )
-        res = (
-            service.files()
-            .list(
-                q=query,
-                fields="files(id, name)",
-                pageSize=1,
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
-            )
-            .execute()
-        )
-        files = res.get("files", [])
-        media = MediaIoBaseUpload(io.BytesIO(data_bytes), mimetype=mime_type, resumable=False)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_text = resp.read().decode("utf-8", errors="replace").strip()
 
-        if files:
-            service.files().update(
-                fileId=files[0]["id"],
-                media_body=media,
-                supportsAllDrives=True,
-            ).execute()
-        else:
-            meta = {"name": filename, "parents": [folder_id]}
-            service.files().create(
-                body=meta,
-                media_body=media,
-                fields="id",
-                supportsAllDrives=True,
-            ).execute()
-        return True, "Synced"
+        if not resp_text:
+            return True, "Synced"
+
+        try:
+            parsed = json.loads(resp_text)
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                return False, str(parsed.get("error") or "Apps Script returned ok=false")
+            return True, "Synced"
+        except Exception:
+            if "error" in resp_text.lower() or "exception" in resp_text.lower():
+                return False, resp_text[:300]
+            return True, "Synced"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
 
 
-def gdrive_download_bytes(filename):
-    service, folder_id, _ = get_gdrive_service_and_folder()
-    if service is None or not folder_id:
-        return None
-    try:
-        safe_q_name = filename.replace("'", "\\'")
-        query = (
-            f"name = '{safe_q_name}' and '{folder_id}' in parents "
-            f"and trashed = false"
-        )
-        res = (
-            service.files()
-            .list(
-                q=query,
-                fields="files(id, name)",
-                pageSize=1,
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
-            )
-            .execute()
-        )
-        files = res.get("files", [])
-        if not files:
-            return None
-        request = service.files().get_media(fileId=files[0]["id"], supportsAllDrives=True)
-        fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, request)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-        return fh.getvalue()
-    except Exception:
-        return None
-
-
 def sync_test_to_gdrive(test_id, test_name, exam_date, records):
-    service, _, init_err = get_gdrive_service_and_folder()
-    if service is None:
-        return False, init_err or "Secrets not configured"
+    webhook_url, folder_id, cfg_err = get_gdrive_webhook_config()
+    if not webhook_url or not folder_id:
+        return False, cfg_err or "Webhook not configured"
 
+    index_str = ""
     if os.path.exists(TESTS_INDEX_FILE):
-        with open(TESTS_INDEX_FILE, "rb") as f:
-            ok_idx, err_idx = gdrive_upsert_bytes("omr_tests_index.json", f.read(), "application/json")
-            if not ok_idx:
-                return False, err_idx
+        with open(TESTS_INDEX_FILE, "r", encoding="utf-8") as f:
+            index_str = f.read()
 
-    hist_bytes = json.dumps(records, indent=2, ensure_ascii=False).encode("utf-8")
-    ok_json, err_json = gdrive_upsert_bytes(f"backup_{test_id}_history.json", hist_bytes, "application/json")
-    if not ok_json:
-        return False, err_json
+    hist_str = json.dumps(records, indent=2, ensure_ascii=False)
+    csv_str = ""
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in test_name)
 
     if records:
         df_exp = pd.DataFrame(records)
@@ -176,61 +109,16 @@ def sync_test_to_gdrive(test_id, test_name, exam_date, records):
             "Option E", "Unanswered", "Total Marks", "Scanned Time"
         ]
         avail_cols = [c for c in cols if c in df_exp.columns]
-        safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in test_name)
-        csv_bytes = df_exp[avail_cols].to_csv(index=False).encode("utf-8-sig")
-        ok_csv, err_csv = gdrive_upsert_bytes(f"{safe_name}_Results.csv", csv_bytes, "text/csv")
-        if not ok_csv:
-            return False, err_csv
+        csv_str = df_exp[avail_cols].to_csv(index=False)
 
-    return True, "Synced"
-
-
-def restore_from_gdrive_if_needed():
-    if st.session_state.get("gdrive_restore_checked"):
-        return
-    st.session_state["gdrive_restore_checked"] = True
-
-    service, _, _ = get_gdrive_service_and_folder()
-    if service is None:
-        return
-
-    local_has_data = False
-    if os.path.exists(TESTS_INDEX_FILE):
-        try:
-            with open(TESTS_INDEX_FILE, "r", encoding="utf-8") as f:
-                t_list = json.load(f)
-            for t in t_list:
-                h_path = os.path.join(TESTS_ROOT, t["id"], "history.json")
-                if os.path.exists(h_path):
-                    with open(h_path, "r", encoding="utf-8") as hf:
-                        if json.load(hf):
-                            local_has_data = True
-                            break
-        except Exception:
-            pass
-
-    if local_has_data:
-        return
-
-    idx_bytes = gdrive_download_bytes("omr_tests_index.json")
-    if not idx_bytes:
-        return
-
-    try:
-        restored_tests = json.loads(idx_bytes.decode("utf-8"))
-        if restored_tests:
-            with open(TESTS_INDEX_FILE, "w", encoding="utf-8") as f:
-                json.dump(restored_tests, f, indent=2, ensure_ascii=False)
-            for t in restored_tests:
-                tid = t["id"]
-                t_dir = os.path.join(TESTS_ROOT, tid)
-                os.makedirs(t_dir, exist_ok=True)
-                h_bytes = gdrive_download_bytes(f"backup_{tid}_history.json")
-                if h_bytes:
-                    with open(os.path.join(t_dir, "history.json"), "wb") as hf:
-                        hf.write(h_bytes)
-    except Exception:
-        pass
+    payload = {
+        "index_json": index_str,
+        "history_filename": f"backup_{test_id}_history.json",
+        "history_json": hist_str,
+        "csv_filename": f"{safe_name}_Results.csv",
+        "csv_text": csv_str,
+    }
+    return post_payload_to_gdrive_webhook(payload)
 
 
 # ==========================================================
@@ -931,9 +819,6 @@ def get_active_layout(test_dir):
 # ==========================================================
 # Multi-Test & Candidate Directory Helper Functions
 # ==========================================================
-restore_from_gdrive_if_needed()
-
-
 def load_tests_index():
     if os.path.exists(TESTS_INDEX_FILE):
         try:
@@ -953,7 +838,7 @@ def save_tests_index(tests):
     with open(TESTS_INDEX_FILE, "w", encoding="utf-8") as f:
         json.dump(tests, f, indent=2, ensure_ascii=False)
     try:
-        gdrive_upsert_bytes("omr_tests_index.json", json.dumps(tests, indent=2, ensure_ascii=False).encode("utf-8"), "application/json")
+        post_payload_to_gdrive_webhook({"index_json": json.dumps(tests, indent=2, ensure_ascii=False)})
     except Exception:
         pass
 
@@ -2448,11 +2333,11 @@ with st.sidebar:
     active_test_name = id_to_name[active_test_id]
     active_test_date = id_to_date[active_test_id]
 
-    gdrive_srv, gdrive_fid, gdrive_init_err = get_gdrive_service_and_folder()
-    if gdrive_srv is not None:
+    wh_url, wh_fid, wh_err = get_gdrive_webhook_config()
+    if wh_url and wh_fid:
         st.success("☁️ Google Drive Auto-Backup: **Connected**")
     else:
-        st.caption(f"☁️ Google Drive Auto-Backup: Not Configured ({gdrive_init_err})")
+        st.caption(f"☁️ Google Drive Auto-Backup: Not Configured ({wh_err})")
 
     with st.expander("➕ புதிய Test உருவாக்க / தேதி மாற்ற"):
         new_t_name = st.text_input("புதிய Test பெயர்", placeholder="எ.கா: Mock Test 1")
